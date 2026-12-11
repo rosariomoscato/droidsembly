@@ -1,0 +1,154 @@
+{
+  "kind": "isolated-instrumented-diagnosis-not-full-test-validation",
+  "elapsedMs": 565.0265999999999,
+  "budgetMs": 5000,
+  "cpuMicroseconds": {
+    "user": 312000,
+    "system": 281000
+  },
+  "files": 610,
+  "violations": [],
+  "enumeration": {
+    "phase": "enumeration",
+    "ms": 118.74969999999996,
+    "entries": 660
+  },
+  "selection": {
+    "phase": "selection",
+    "ms": 33.29340000000002,
+    "entries": 610
+  },
+  "completedFiles": 610,
+  "complete": true,
+  "completedFilesSha256": "22a77030969978fee853ca55c965c317e5b8f1e4d988058c1ca03418c510a5ae",
+  "totalReadMs": 359.2934000000007,
+  "totalCheckMs": 24.780100000001198,
+  "totalYieldMs": 20.680099999999925,
+  "slowestFiles": [
+    {
+      "phase": "file",
+      "file": "src\\ui\\games\\PetGame.tsx",
+      "characters": 27011,
+      "readMs": 4.31370000000004,
+      "checkMs": 0.3141000000000531,
+      "ms": 4.627800000000093
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\ActivityTicker.tsx",
+      "characters": 5189,
+      "readMs": 2.995300000000043,
+      "checkMs": 0.038399999999910506,
+      "ms": 3.0336999999999534
+    },
+    {
+      "phase": "file",
+      "file": "src\\ui\\micText.test.ts",
+      "characters": 4132,
+      "readMs": 2.4378999999998996,
+      "checkMs": 0.03560000000004493,
+      "ms": 2.4734999999999445
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\desk\\deskLayout.test.ts",
+      "characters": 2427,
+      "readMs": 2.4038999999999078,
+      "checkMs": 0.01520000000004984,
+      "ms": 2.4190999999999576
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\Jukebox.tsx",
+      "characters": 24975,
+      "readMs": 1.9786000000000286,
+      "checkMs": 0.17589999999995598,
+      "ms": 2.1544999999999845
+    },
+    {
+      "phase": "file",
+      "file": "src\\ui\\mic.ts",
+      "characters": 27895,
+      "readMs": 1.4857999999999265,
+      "checkMs": 0.6617999999999711,
+      "ms": 2.1475999999998976
+    },
+    {
+      "phase": "file",
+      "file": "src\\ui\\hudContrast.test.ts",
+      "characters": 2303,
+      "readMs": 2.0312999999999874,
+      "checkMs": 0.015800000000012915,
+      "ms": 2.0471000000000004
+    },
+    {
+      "phase": "file",
+      "file": "src\\ui\\music.ts",
+      "characters": 24179,
+      "readMs": 1.4889000000000578,
+      "checkMs": 0.5086000000000013,
+      "ms": 1.9975000000000591
+    },
+    {
+      "phase": "file",
+      "file": "src\\ui\\musicMix.test.ts",
+      "characters": 5503,
+      "readMs": 1.8733999999999469,
+      "checkMs": 0.027100000000018554,
+      "ms": 1.9004999999999654
+    },
+    {
+      "phase": "file",
+      "file": "src\\ui\\weatherMix.test.ts",
+      "characters": 2126,
+      "readMs": 1.8817999999999984,
+      "checkMs": 0.01609999999993761,
+      "ms": 1.897899999999936
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\events\\scenes\\Balloon.tsx",
+      "characters": 3160,
+      "readMs": 1.8659999999999854,
+      "checkMs": 0.017999999999915417,
+      "ms": 1.8839999999999009
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\confetti.test.ts",
+      "characters": 4463,
+      "readMs": 1.8024000000000342,
+      "checkMs": 0.025200000000040745,
+      "ms": 1.827600000000075
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\boardStats.ts",
+      "characters": 3333,
+      "readMs": 1.7344999999999118,
+      "checkMs": 0.06389999999998963,
+      "ms": 1.7983999999999014
+    },
+    {
+      "phase": "file",
+      "file": "src\\photo\\gallery.ts",
+      "characters": 2438,
+      "readMs": 1.7299000000000433,
+      "checkMs": 0.01569999999992433,
+      "ms": 1.7455999999999676
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\desk\\DeskStory.tsx",
+      "characters": 15268,
+      "readMs": 1.620800000000031,
+      "checkMs": 0.11509999999998399,
+      "ms": 1.735900000000015
+    }
+  ],
+  "conditions": {
+    "withinBudget": true,
+    "enoughFiles": true,
+    "noViolations": true
+  }
+}

@@ -1,0 +1,150 @@
+{
+  "kind": "isolated-instrumented-diagnosis-not-full-test-validation",
+  "elapsedMs": 42747.6262,
+  "budgetMs": 5000,
+  "cpuMicroseconds": {
+    "user": 328000,
+    "system": 516000
+  },
+  "files": 610,
+  "violations": [],
+  "enumeration": {
+    "phase": "enumeration",
+    "ms": 104.67739999999998,
+    "entries": 660
+  },
+  "selection": {
+    "phase": "selection",
+    "ms": 40.64359999999999,
+    "entries": 610
+  },
+  "totalReadMs": 42445.913200000046,
+  "totalCheckMs": 34.07130000003923,
+  "slowestFiles": [
+    {
+      "phase": "file",
+      "file": "src\\world\\meals.ts",
+      "characters": 6888,
+      "readMs": 1032.5137000000032,
+      "checkMs": 0.05469999999695574,
+      "ms": 1032.5684
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\toys\\throwSim.resources.test.ts",
+      "characters": 2569,
+      "readMs": 681.2543000000005,
+      "checkMs": 0.01810000000114087,
+      "ms": 681.2724000000017
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\paint\\painter.ts",
+      "characters": 6944,
+      "readMs": 550.0833999999995,
+      "checkMs": 0.03480000000126893,
+      "ms": 550.1182000000008
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\toys\\mugs.ts",
+      "characters": 4914,
+      "readMs": 519.0177999999942,
+      "checkMs": 0.02680000000691507,
+      "ms": 519.0446000000011
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\toys\\hits.ts",
+      "characters": 5271,
+      "readMs": 495.4164000000019,
+      "checkMs": 0.027600000001257285,
+      "ms": 495.44400000000314
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\snackBreak.test.ts",
+      "characters": 8181,
+      "readMs": 473.8732000000018,
+      "checkMs": 0.0610000000015134,
+      "ms": 473.93420000000333
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\themes\\kit\\runs.tsx",
+      "characters": 6075,
+      "readMs": 467.6247000000003,
+      "checkMs": 0.02929999999832944,
+      "ms": 467.65399999999863
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\toys\\npc.ts",
+      "characters": 7973,
+      "readMs": 383.4600999999966,
+      "checkMs": 0.06590000000142027,
+      "ms": 383.525999999998
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\weather\\Precipitation.tsx",
+      "characters": 11164,
+      "readMs": 348.71310000000085,
+      "checkMs": 0.04320000000006985,
+      "ms": 348.7563000000009
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\toys\\dogPlaces.ts",
+      "characters": 6646,
+      "readMs": 334.79669999999896,
+      "checkMs": 0.05740000000514556,
+      "ms": 334.8541000000041
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\stickies.ts",
+      "characters": 11707,
+      "readMs": 310.91339999999764,
+      "checkMs": 0.05080000000089058,
+      "ms": 310.9641999999985
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\stage.ts",
+      "characters": 4982,
+      "readMs": 272.2011999999995,
+      "checkMs": 0.04950000000098953,
+      "ms": 272.2507000000005
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\themes\\halloween.tsx",
+      "characters": 18987,
+      "readMs": 267.70130000000063,
+      "checkMs": 0.13330000000132713,
+      "ms": 267.83460000000196
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\presence\\presenceState.ts",
+      "characters": 15524,
+      "readMs": 256.9307000000008,
+      "checkMs": 0.11530000000129803,
+      "ms": 257.0460000000021
+    },
+    {
+      "phase": "file",
+      "file": "src\\world\\toys\\Dog.tsx",
+      "characters": 27110,
+      "readMs": 243.23199999999997,
+      "checkMs": 0.10130000000208383,
+      "ms": 243.33330000000205
+    }
+  ],
+  "conditions": {
+    "withinBudget": false,
+    "enoughFiles": true,
+    "noViolations": true
+  }
+}
