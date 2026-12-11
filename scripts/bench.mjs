@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { chromium } from '@playwright/test';
-import { cpuStats, eventType, floorsToVisit, frameStats, median, medianRun, parseReadout, portProblem, routeTour, wsStats, yawTo } from './benchSteps.mjs';
+import { cpuStats, eventType, floorsToVisit, frameStats, median, medianRun, parseReadout, portProblem, routeTour, writeReport, wsStats, yawTo } from './benchSteps.mjs';
 
 const HELP = `
   node scripts/bench.mjs [options]       (after npm run build)
@@ -35,6 +35,9 @@ const HELP = `
     --profile                   record a CPU profile of each measured window (.cpuprofile beside the report)
     --label <text>              a name for this run, kept in the report ("before", "after")
     --out <file>                where the JSON report goes (default a file in the temp folder)
+                                checkpointed after each visit; status is incomplete until all visits succeed.
+                                plannedVisits is null until the office answers. Failed/interrupted runs exit nonzero.
+                                Forced kills cannot save an in-flight visit; power loss may also lose buffered writes.
 `;
 
 const { values } = parseArgs({
@@ -84,7 +87,8 @@ let server = null;
 let home = null;
 let stopping = false;
 let base = values.url?.replace(/\/$/, '');
-if (!base) {
+function startOffice() {
+  if (base) return;
   const port = num(values.port);
   const problem = portProblem(port);
   if (problem) throw new Error(`--port: ${problem}. Pick another (your reserved port, or BENCH_PORT).`);
@@ -108,13 +112,12 @@ if (!base) {
 }
 
 function stopServer() {
-  if (!server || server.exitCode !== null) return;
+  if (!server?.pid || stopping || server.exitCode !== null || server.signalCode !== null) return;
   stopping = true;
   if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(server.pid), '/T', '/F'], { windowsHide: true });
   else process.kill(-server.pid, 'SIGTERM');
 }
 process.on('exit', stopServer);
-process.on('SIGINT', () => process.exit(130));
 
 async function officeState() {
   return fetch(`${base}/api/state`)
@@ -306,69 +309,160 @@ async function visit(browser, floor) {
 // ---------- the run ----------
 
 const out = values.out ?? path.join(os.tmpdir(), `cubefarm-bench-${Date.now()}.json`);
-let state = null;
-for (let i = 0; i < 240 && !state; i++) {
-  if (server && server.exitCode !== null) throw new Error(`the office exited with code ${server.exitCode}`);
-  state = await officeState();
-  if (!state) await sleep(500);
-}
-if (!state) throw new Error(`no office answered at ${base}`);
-const floors = state.repos.length;
-const visits = floorsToVisit(floors, values.visit?.split(',').map(num));
-console.log(`measuring ${visits.map((f) => (f ? `floor ${f}` : 'the lobby')).join(', ')} of ${floors} floors, ${state.agents.length} people, ANGLE ${angle}`);
-if (server) await sleep(num(values.settle) * 1000);
-
-const browser = await chromium.launch({
-  headless: true,
-  executablePath: values.browser || undefined,
-  args: [`--use-angle=${angle}`, '--ignore-gpu-blocklist', ...(angle === 'swiftshader' ? ['--enable-unsafe-swiftshader'] : ['--enable-gpu'])],
-});
-const probe = await browser.newPage();
-const gpu = await probe.evaluate(() => {
-  const gl = document.createElement('canvas').getContext('webgl2');
-  const ext = gl?.getExtension('WEBGL_debug_renderer_info');
-  return gl && ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null;
-});
-await probe.close();
-
-const locations = [];
-for (const floor of visits) {
-  const runs = [];
-  for (let r = 0; r < num(values.runs); r++) {
-    const busy = (await officeState())?.agents.filter((a) => a.status === 'working' || a.status === 'preparing').length ?? null;
-    const run = await visit(browser, floor).catch((err) => ({ floor, failed: String(err?.message ?? err).split('\n')[0] }));
-    if (run.failed) {
-      console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1} failed: ${run.failed}`);
-      continue;
-    }
-    runs.push({ ...run, busy });
-    const h = run.hitches;
-    if (h) console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1}: worst frame ${run.frameMs.max} ms, ${run.frameMs.over100} frames over 100 ms; recorded ${h.frames} hitches (${h.causes.map(([c, n]) => `${n} ${c}`).join(', ') || 'none'}), ${h.programsLinked} programs linked, ${h.dprSteps} DPR steps, ${h.gfxChanges} tier changes${run.route ? `, ${run.route.legs} legs walked` : ''}`);
-    const ws = `${(run.ws.bytesPerSecond / 1024).toFixed(1)} KB/s`;
-    console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1}: ${run.fps} fps, p95 ${run.frameMs.p95} ms, main thread ${run.cpu.mainMsPerFrame} ms/frame, ${run.renderer?.calls ?? '?'} calls, ${run.renderer?.triangles ?? '?'} tris, heap ${run.heapMB} MB, ${run.audioNodes ?? '?'} audio nodes, ws ${ws}${run.errors.length ? `, ${run.errors.length} console errors` : ''}`);
-  }
-  const agents = state.agents.filter((a) => state.repos.find((x) => x.id === a.repoId)?.floor === floor).length;
-  locations.push({ name: floor ? `floor ${floor}` : 'lobby', floor, people: agents, median: medianRun(runs), runs });
-}
-await browser.close();
-stopServer();
-
+const requestedVisits = values.visit?.split(',').map(num);
 const report = {
   label: values.label,
   at: new Date().toISOString(),
   commit: `${git('rev-parse', '--short', 'HEAD')}${git('status', '--porcelain') ? '+dirty' : ''}`,
-  office: { floors, people: state.agents.length, scale: values.url ? 'attached' : values.standard ? 'standard' : `${values.floors}x${values.agents}` },
-  browser: { angle, gpu, viewport: `${width}x${height}`, scale: num(values.scale), throttle: num(values.throttle), gfx: values.gfx ?? null, visitors: num(values.visitors) },
+  office: { floors: null, people: null, scale: values.url ? 'attached' : values.standard ? 'standard' : `${values.floors}x${values.agents}` },
+  browser: { angle, gpu: null, viewport: `${width}x${height}`, scale: num(values.scale), throttle: num(values.throttle), gfx: values.gfx ?? null, visitors: num(values.visitors) },
   machine: { platform: process.platform, cpus: os.cpus().length, cpu: os.cpus()[0]?.model ?? null, memoryGB: Math.round(os.totalmem() / 2 ** 30), loadavg: os.loadavg() },
-  window: { seconds, warmup: num(values.warmup), runs: num(values.runs), route: route > 0 },
-  locations,
+  window: { seconds, warmup: num(values.warmup), runs: num(values.runs), route: route > 0, settle: num(values.settle), profile: Boolean(values.profile) },
+  status: 'incomplete',
+  requestedVisits: requestedVisits ?? null,
+  plannedVisits: null, // the actual floor count is not known until the office answers
+  completedVisits: 0,
+  failedVisits: 0,
+  error: null,
+  locations: [],
 };
-fs.writeFileSync(out, JSON.stringify(report, null, 2));
-console.log(`\n${'where'.padEnd(10)}${'fps'.padStart(7)}${'p95 ms'.padStart(9)}${'worst'.padStart(8)}${'>100ms'.padStart(8)}${'hitches'.padStart(9)}${'cpu ms'.padStart(8)}${'calls'.padStart(8)}${'tris'.padStart(10)}${'heap MB'.padStart(9)}${'audio'.padStart(7)}${'ws KB/s'.padStart(9)}`);
-for (const l of locations) {
-  const m = l.median;
-  console.log(`${l.name.padEnd(10)}${String(m.fps).padStart(7)}${String(m.frameMsP95).padStart(9)}${String(m.frameMsMax).padStart(8)}${String(m.framesOver100).padStart(8)}${String(m.hitches).padStart(9)}${String(m.mainMsPerFrame).padStart(8)}${String(m.drawCalls).padStart(8)}${String(m.triangles).padStart(10)}${String(m.heapMB).padStart(9)}${String(m.audioNodes).padStart(7)}${(m.wsBytesPerSecond / 1024).toFixed(1).padStart(9)}`);
+let browser = null;
+let activeVisit = null;
+
+function checkpoint() {
+  report.at = new Date().toISOString();
+  report.machine.loadavg = os.loadavg();
+  writeReport(out, report);
 }
+
+function failVisit(reason) {
+  if (!activeVisit) return;
+  const { location, run } = activeVisit;
+  location.failures.push({ run, reason });
+  report.failedVisits++;
+  activeVisit = null;
+}
+
+// Synchronous checkpointing also works when the browser or office is stuck.
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(signal, () => {
+    try {
+      report.error = `interrupted by ${signal}`;
+      report.status = 'incomplete';
+      failVisit(report.error);
+      checkpoint();
+    } finally {
+      process.exit(code);
+    }
+  });
+}
+
+async function runBenchmark() {
+  startOffice();
+  let state = null;
+  for (let i = 0; i < 240 && !state; i++) {
+    if (server && server.exitCode !== null) throw new Error(`the office exited with code ${server.exitCode}`);
+    state = await officeState();
+    if (!state) await sleep(500);
+  }
+  if (!state) throw new Error(`no office answered at ${base}`);
+  const floors = state.repos.length;
+  const visits = floorsToVisit(floors, requestedVisits);
+  const runsPerFloor = num(values.runs);
+  if (!Number.isInteger(runsPerFloor) || runsPerFloor < 1) throw new Error('--runs must be a positive integer');
+  report.office.floors = floors;
+  report.office.people = state.agents.length;
+  report.plannedVisits = visits.flatMap((floor) => Array.from({ length: runsPerFloor }, (_, r) => ({ floor, run: r + 1 })));
+  if (!visits.length) throw new Error('no valid floors to visit');
+  report.locations = visits.map((floor) => ({
+    name: floor ? `floor ${floor}` : 'lobby',
+    floor,
+    people: state.agents.filter((a) => state.repos.find((x) => x.id === a.repoId)?.floor === floor).length,
+    median: medianRun([]),
+    runs: [],
+    failures: [],
+  }));
+  checkpoint();
+  console.log(`measuring ${visits.map((f) => (f ? `floor ${f}` : 'the lobby')).join(', ')} of ${floors} floors, ${state.agents.length} people, ANGLE ${angle}`);
+  if (server) await sleep(num(values.settle) * 1000);
+
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: values.browser || undefined,
+    args: [`--use-angle=${angle}`, '--ignore-gpu-blocklist', ...(angle === 'swiftshader' ? ['--enable-unsafe-swiftshader'] : ['--enable-gpu'])],
+    // The benchmark handles signals itself so it can checkpoint before exiting.
+    handleSIGINT: false,
+    handleSIGTERM: false,
+    handleSIGHUP: false,
+  });
+  const probe = await browser.newPage();
+  report.browser.gpu = await probe.evaluate(() => {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const ext = gl?.getExtension('WEBGL_debug_renderer_info');
+    return gl && ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null;
+  });
+  await probe.close();
+  checkpoint();
+
+  for (const location of report.locations) {
+    const { floor, runs } = location;
+    for (let r = 0; r < runsPerFloor; r++) {
+      activeVisit = { location, run: r + 1 };
+      const busy = (await officeState())?.agents.filter((a) => a.status === 'working' || a.status === 'preparing').length ?? null;
+      let run;
+      try {
+        run = await visit(browser, floor);
+      } catch (err) {
+        const reason = String(err?.message ?? err);
+        failVisit(reason);
+        checkpoint();
+        console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1} failed: ${reason.split('\n')[0]}`);
+        continue;
+      }
+      runs.push({ ...run, busy, run: r + 1 });
+      location.median = medianRun(runs);
+      report.completedVisits++;
+      activeVisit = null;
+      checkpoint();
+      const h = run.hitches;
+      if (h) console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1}: worst frame ${run.frameMs.max} ms, ${run.frameMs.over100} frames over 100 ms; recorded ${h.frames} hitches (${h.causes.map(([c, n]) => `${n} ${c}`).join(', ') || 'none'}), ${h.programsLinked} programs linked, ${h.dprSteps} DPR steps, ${h.gfxChanges} tier changes${run.route ? `, ${run.route.legs} legs walked` : ''}`);
+      const ws = `${(run.ws.bytesPerSecond / 1024).toFixed(1)} KB/s`;
+      console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1}: ${run.fps} fps, p95 ${run.frameMs.p95} ms, main thread ${run.cpu.mainMsPerFrame} ms/frame, ${run.renderer?.calls ?? '?'} calls, ${run.renderer?.triangles ?? '?'} tris, heap ${run.heapMB} MB, ${run.audioNodes ?? '?'} audio nodes, ws ${ws}${run.errors.length ? `, ${run.errors.length} console errors` : ''}`);
+    }
+  }
+}
+
+checkpoint();
+console.log(`report checkpoint: ${out}`);
+try {
+  await runBenchmark();
+} catch (err) {
+  report.error = String(err?.message ?? err);
+  failVisit(report.error);
+  console.error(report.error);
+  checkpoint();
+}
+try {
+  try {
+    await browser?.close();
+  } finally {
+    stopServer();
+  }
+} catch (err) {
+  const reason = String(err?.message ?? err);
+  report.error = report.error ? `${report.error}\ncleanup: ${reason}` : reason;
+  console.error(reason);
+}
+if (report.error === null && report.plannedVisits?.length && report.completedVisits === report.plannedVisits.length && report.failedVisits === 0) report.status = 'complete';
+checkpoint();
+if (report.status !== 'complete') process.exitCode = 1;
+console.log(`\n${'where'.padEnd(10)}${'fps'.padStart(7)}${'p95 ms'.padStart(9)}${'worst'.padStart(8)}${'>100ms'.padStart(8)}${'hitches'.padStart(9)}${'cpu ms'.padStart(8)}${'calls'.padStart(8)}${'tris'.padStart(10)}${'heap MB'.padStart(9)}${'audio'.padStart(7)}${'ws KB/s'.padStart(9)}`);
+for (const l of report.locations) {
+  const m = l.median;
+  const ws = m.wsBytesPerSecond === null ? 'null' : (m.wsBytesPerSecond / 1024).toFixed(1);
+  console.log(`${l.name.padEnd(10)}${String(m.fps).padStart(7)}${String(m.frameMsP95).padStart(9)}${String(m.frameMsMax).padStart(8)}${String(m.framesOver100).padStart(8)}${String(m.hitches).padStart(9)}${String(m.mainMsPerFrame).padStart(8)}${String(m.drawCalls).padStart(8)}${String(m.triangles).padStart(10)}${String(m.heapMB).padStart(9)}${String(m.audioNodes).padStart(7)}${ws.padStart(9)}`);
+}
+console.log(`${report.status}: ${report.completedVisits}/${report.plannedVisits?.length ?? '?'} visits completed, ${report.failedVisits} failed`);
 console.log(`\nreport: ${out}`);
 try {
   if (home) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });

@@ -1,5 +1,18 @@
-// The scale benchmark's pure parts (bench.mjs): reading the options, which floors it visits, and turning frame times,
-// renderer counters and websocket frames into the report's numbers. Plain JavaScript, so it runs without tsx.
+// The scale benchmark's helpers (bench.mjs): planning visits, reporting evidence and calculating metrics.
+// Plain JavaScript, so it runs without tsx.
+import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+
+/** Publish a whole JSON snapshot without truncating the last good report if writing is interrupted. */
+export function writeReport(out, report) {
+  const temp = `${out}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, JSON.stringify(report, null, 2), { flag: 'wx' });
+    fs.renameSync(temp, out);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
 
 /** Ports a benchmark must never use: the live office's server and Vite, and the floors' preview range. */
 export function portProblem(port) {
