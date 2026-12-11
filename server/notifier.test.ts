@@ -10,7 +10,7 @@ import type { NoteView, NotifySettings } from '../shared/types.ts';
 import { createDemoBackend } from './demo.ts';
 import { Notifier, type NotifyRequest } from './notifier.ts';
 import { Swarm } from './swarm.ts';
-import { scanClientSources } from '../scripts/clientSourcePolicy.ts';
+import { scanClientSources, summarizeSourceScan, type SourceScanObservation } from '../scripts/clientSourcePolicy.ts';
 
 const SECRETS = {
   ntfy: { url: 'https://ntfy.sh/ntfySECRETtopic4242', token: 'tk_ntfySECRET4242' },
@@ -102,11 +102,24 @@ describe('notification secrets', () => {
     expect(Object.keys(n.channelsView().webhooks)).toEqual(['ntfy']);
   });
 
-  it('are never handled by the browser code', async () => {
+  it('are never handled by the browser code', async ({ onTestFailed }) => {
     // The client gets hints over REST and the websocket; nothing under client/ may read the server's secrets files or import its code.
     const root = path.resolve(import.meta.dirname, '..', 'client');
+    const observations: SourceScanObservation[] = [];
+    const controller = new AbortController();
+    const cpu = process.cpuUsage();
     const started = performance.now();
-    const { files, violations } = await scanClientSources(root);
+    onTestFailed(() => {
+      // The runner can time out at a batch yield, before the scan returns.
+      // Retain completed work and stop further reads after that failed test.
+      controller.abort();
+      console.info('Client source-policy failure:', JSON.stringify({
+        elapsedMs: performance.now() - started, budgetMs: 5000,
+        cpuMicroseconds: process.cpuUsage(cpu),
+        ...summarizeSourceScan(observations),
+      }));
+    });
+    const { files, violations } = await scanClientSources(root, event => observations.push(event), controller.signal);
     // Synchronous I/O must not evade the existing five-second asynchronous
     // timeout by blocking its timer. Enforce the same budget explicitly too.
     expect(performance.now() - started).toBeLessThan(5_000);
