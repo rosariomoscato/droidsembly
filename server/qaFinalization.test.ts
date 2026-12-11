@@ -30,7 +30,7 @@ afterEach(async () => {
   await fs.rm(home, { recursive: true, force: true, maxRetries: 5 });
 });
 
-async function office(verdict: 'pass' | 'fail', commentFails = false) {
+async function setupOffice(commentFails = false) {
   const backend = createDemoBackend();
   backend.allowWork = () => false;
   swarm = new Swarm(backend);
@@ -62,16 +62,40 @@ async function office(verdict: 'pass' | 'fail', commentFails = false) {
   const duplicate = vi.spyOn(swarm as unknown as { runQa(): Promise<void> }, 'runQa').mockImplementation(async () => {
     agent.status = 'preparing';
   });
+  return { office: swarm, backend, repo, agent, qa, pull, comment, duplicate, posting };
+}
+
+async function office(verdict: 'pass' | 'fail', commentFails = false) {
+  const o = await setupOffice(commentFails);
   const result: SessionResult = {
     ok: true, text: '', errors: [], costUsd: 0, turns: 1,
     structured: { verdict, summary: 'Reviewed the foundation.', checks: [], commands: [], screenshots: [], fixInstructions: 'Fix the finding.' },
   };
-  finishing = swarm['onFinished'](agent, repo, result);
-  await posting;
-  return { office: swarm, backend, repo, agent, qa, pull, comment, duplicate };
+  finishing = o.office['onFinished'](o.agent, o.repo, result);
+  await o.posting;
+  return o;
 }
 
 describe('QA result publication', () => {
+  it.each([
+    { checks: [null] },
+    { commands: [null] },
+    { checks: [{ name: 'Acceptance criterion', result: 'unknown', details: 'Not verified' }] },
+  ])('requeues an invalid provider report (%j) without publishing it', async fields => {
+    const o = await setupOffice();
+    release!();
+    const result: SessionResult = {
+      ok: true, text: '', errors: [], costUsd: 0, turns: 1,
+      structured: { verdict: 'pass', summary: 'Reviewed the foundation.', checks: [], commands: [], screenshots: [], ...fields },
+    };
+    await expect(o.office['onFinished'](o.agent, o.repo, result)).resolves.toBeUndefined();
+    expect(o.qa.status).toBe('queued');
+    expect(o.qa.sessionFailures).toBe(1);
+    expect(o.agent.status).toBe('error');
+    expect(o.agent.lastError).toBe('QA finished without a usable report');
+    expect(o.comment).not.toHaveBeenCalled();
+  });
+
   it.each(['pass', 'fail'] as const)('does not requeue or reassign a %s report while its comment is still posting', async verdict => {
     const o = await office(verdict);
     vi.setSystemTime(Date.now() + ORPHAN_GRACE_MS + 60_000);
