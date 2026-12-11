@@ -25,6 +25,8 @@ La [guida tecnica inglese](CONTRIBUTING.md#run-it-from-source) descrive launcher
 - Riporta i controlli eseguiti e gli eventuali fallimenti. Per modifiche visive allega screenshot ottenuti in demo isolata.
 - Prima di una PR esegui `npm run typecheck`, `npm test` e `npm run build`; in PowerShell usa `npm.cmd`.
 - I test devono essere offline, senza provider AI o repository reali e senza usare la home dati dell'installazione personale. I test e2e sono facoltativi: eseguili solo quando richiesti dall'issue.
+- GitHub Actions (`.github/workflows/ci.yml`) esegue `npm ci`, `npm run typecheck`, `npm test`, `npm run build` e lo smoke del pacchetto demo per le PR verso `dev`/`main` e i push su entrambi. Ubuntu usa Node 24 ed è sempre eseguito; per modifiche sensibili al sistema si aggiungono Windows Node 24, macOS Intel nativo, macOS ARM64 nativo e la copertura aggiuntiva Windows Node 22. Le PR verso `dev` che toccano solo client/e2e/documentazione possono saltare i job Windows/macOS secondo il filtro dei percorsi esistente; uno skip non è una nuova verifica della piattaforma. Push, esecuzioni manuali e promozioni verso `main` eseguono i job OS.
+- `npm run test:e2e` è uno smoke test Playwright locale e facoltativo, non parte della CI. Lo smoke del pacchetto usa demo e agenti simulati; la validazione di login/provider reali Claude, Codex o OpenCode e del cloud è separata e limitata alle guide di validazione pertinenti.
 
 La CI di main della beta.2 ha superato i cinque ambienti, ma #39/#42 restano in monitoraggio e #109 irrisolta. Consulta le [note della release](https://github.com/rosariomoscato/droidsembly/releases/tag/droidsembly-v0.5.0-beta.2); una CI verde non dimostra risolti tutti i precedenti fallimenti intermittenti o gli FPS.
 

@@ -1,6 +1,6 @@
 # Agents
 
-How cubefarm thinks about its agents: interchangeable coding agents, each on a machine of its own, and how a floor's team grows and shrinks. For the life of an issue and a pull request, see [How it works](how-it-works.md).
+How Droidsembly thinks about its agents: interchangeable coding agents, each on a machine of its own, and how a floor's team grows and shrinks. For the life of an issue and a pull request, see [How it works](how-it-works.md).
 
 ## An agent is an agent
 
@@ -20,7 +20,7 @@ Most people have one subscription, so the default is every agent on the same pro
 
 ## The CEO on OpenCode
 
-New offices propose **OpenCode** for terminal workers (local or Upstash Box) and for the CEO, without imposing a provider or model. Existing choices are preserved; older offices with missing defaults retain their previous Claude behavior. In Settings, select **Real terminals** to use OpenCode. The CEO's **Coding agent** selector is available in the manager's console → **CEO** and the CEO's desk → **Setup**. OpenCode **2.x** must be installed and signed in on this computer. The Agent SDK runtime still uses Claude Code.
+New offices propose **OpenCode V2** for terminal workers (local or Upstash Box) and for the local CEO, without imposing a provider or model. Existing choices are preserved; older offices with missing defaults retain their previous Claude behavior. In Settings, select **Real terminals** to use OpenCode. The CEO can use Claude Code or OpenCode, not Codex. The CEO's **Coding agent** selector is available in the manager's console → **CEO** and the CEO's desk → **Setup**. OpenCode **2.x** must be installed and signed in on this computer for local workers and the CEO; a Box worker uses its Box-owned installation and sign-in. The Agent SDK runtime still uses Claude Code and is not the new-office terminal default.
 
 CubeFarm checks `opencode --version` during detection and immediately before starting a new OpenCode terminal, for both the CEO and team members. V1, other unsupported major versions, and versions that cannot be verified are refused with a compatibility message; the office never upgrades OpenCode for you. Incompatible installed versions are disabled in the coding-agent selector.
 
@@ -84,12 +84,12 @@ Codex and OpenCode agents can run on a model server on your computer instead of 
 
 | Server | Model name | Address (override) | Codex | OpenCode |
 | --- | --- | --- | --- | --- |
-| [Ollama](https://ollama.com) | `ollama/qwen3-coder` | `http://127.0.0.1:11434/v1` (`CUBEFARM_OLLAMA_URL`) | its own `--oss` | ✓ |
-| [LM Studio](https://lmstudio.ai) | `lmstudio/qwen/qwen3-coder-30b` | `http://127.0.0.1:1234/v1` (`CUBEFARM_LMSTUDIO_URL`) | its own `--oss` | ✓ |
-| [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) | `llamacpp/<model>` | `http://127.0.0.1:8080/v1` (`CUBEFARM_LLAMACPP_URL`) | Responses API | ✓ |
-| oMLX | `omlx/<model>` | `http://127.0.0.1:8000/v1` (`CUBEFARM_OMLX_URL`) | Responses API | ✓ |
+| [Ollama](https://ollama.com) | `ollama/qwen3-coder` | `http://127.0.0.1:11434/v1` (`DROIDSEMBLY_OLLAMA_URL`; legacy `CUBEFARM_OLLAMA_URL`) | its own `--oss` | ✓ |
+| [LM Studio](https://lmstudio.ai) | `lmstudio/qwen/qwen3-coder-30b` | `http://127.0.0.1:1234/v1` (`DROIDSEMBLY_LMSTUDIO_URL`; legacy `CUBEFARM_LMSTUDIO_URL`) | its own `--oss` | ✓ |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) | `llamacpp/<model>` | `http://127.0.0.1:8080/v1` (`DROIDSEMBLY_LLAMACPP_URL`; legacy `CUBEFARM_LLAMACPP_URL`) | Responses API | ✓ |
+| oMLX | `omlx/<model>` | `http://127.0.0.1:8000/v1` (`DROIDSEMBLY_OMLX_URL`; legacy `CUBEFARM_OMLX_URL`) | Responses API | ✓ |
 
-Everything after the first `/` is the server's own name for the model. OpenCode gets the server as an OpenAI-compatible provider; Codex uses its built-in Ollama and LM Studio support, or, for the others (or an address you changed), a provider pointed at the server's Responses API. Set the `CUBEFARM_*_URL` variables in the office's environment before starting it. Claude Code stays on Claude; the CEO can use a local model through OpenCode. Cloud agents can't reach a server on your computer. Agents need a model that's good at tool calls and a long context (Ollama's default context is too short for agent work: raise `num_ctx` / `OLLAMA_CONTEXT_LENGTH`).
+Everything after the first `/` is the server's own name for the model. OpenCode gets the server as an OpenAI-compatible provider; Codex uses its built-in Ollama and LM Studio support, or, for the others (or an address you changed), a provider pointed at the server's Responses API. Set the canonical `DROIDSEMBLY_*_URL` variables in the office's environment before starting it; the documented `CUBEFARM_*_URL` names remain accepted aliases. Claude Code stays on Claude; the CEO can use a local model through OpenCode. Cloud agents can't reach a server on your computer. Agents need a model that's good at tool calls and a long context (Ollama's default context is too short for agent work: raise `num_ctx` / `OLLAMA_CONTEXT_LENGTH`).
 
 ## A floor's team
 
