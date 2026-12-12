@@ -49,12 +49,13 @@ childProcess.spawn = (command, args, options) => {
   return child;
 };
 const realSpawnSync = childProcess.spawnSync;
-function finishOffice() {
-  office.exitCode = 0;
+function finishOffice(code = 0, signal = null) {
+  office.exitCode = code;
+  office.signalCode = signal;
   office.stdout.end();
   office.stderr.end();
-  office.emit('exit', 0, null);
-  office.emit('close', 0, null);
+  office.emit('exit', code, signal);
+  office.emit('close', code, signal);
 }
 function stopOffice() {
   console.log('fixture office stopped');
@@ -75,7 +76,7 @@ childProcess.spawnSync = (command, args, options) => {
 };
 net.createServer = () => Object.assign(new EventEmitter(), {
   listen(port, host, listening) {
-    if (port !== 19439 || host !== '127.0.0.1' || office.exitCode !== 0) throw new Error('fixture release checked before office exit');
+    if (port !== 19439 || host !== '127.0.0.1' || (office.exitCode === null && office.signalCode === null)) throw new Error('fixture release checked before office exit');
     portReleased = true;
     console.log('fixture port released');
     listening();
@@ -175,6 +176,8 @@ export const chromium = {
       }),
       close: async () => {
         if (fixturePhase === 'context-close') return interrupt();
+        if (fixturePhase === 'demo-exits-after-sample') finishOffice();
+        if (fixturePhase === 'demo-signaled-after-sample') finishOffice(null, 'SIGTERM');
         console.log('fixture context closed');
         if (process.env.BENCH_FIXTURE_CONTEXT_FAIL === '1') throw new Error('fixture context close failed');
       },

@@ -121,7 +121,7 @@ function startOffice() {
     windowsHide: true,
     detached: process.platform !== 'win32', // its own process group, so stopping it takes its children too
   });
-  serverClosed = new Promise((resolve) => server.once('close', resolve));
+  serverClosed = new Promise((resolve) => server.once('close', (code, signal) => resolve({ code, signal })));
   server.on('error', (err) => { spawnError = err; });
   let pending = '';
   server.stdout.setEncoding('utf8');
@@ -144,7 +144,7 @@ function startOffice() {
 }
 
 function requestServerStop() {
-  if (!server?.pid || stopping || server.exitCode !== null || server.signalCode !== null) return;
+  if (!server?.pid || stopping || server.exitCode !== null || server.signalCode !== null) return false;
   stopping = true;
   if (process.platform === 'win32') {
     const result = spawnSync('taskkill', ['/PID', String(server.pid), '/T', '/F'], { windowsHide: true });
@@ -153,18 +153,24 @@ function requestServerStop() {
     try {
       process.kill(-server.pid, 'SIGTERM');
     } catch (err) {
-      if (err.code !== 'ESRCH') throw err;
+      if (err.code === 'ESRCH') return false;
+      throw err;
     }
   }
+  return true;
 }
 
 async function closeOffice() {
-  requestServerStop();
-  await serverClosed;
+  const stopRequested = requestServerStop();
+  const exit = await serverClosed;
   if (demoReady) await assertPortReleased(num(values.port));
   const logError = await officeLogClosed;
   if (logError) throw logError;
   if (home) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  if (demoReady && !stopRequested) {
+    const reason = exit.signal ? `signal ${exit.signal}` : `code ${exit.code}`;
+    throw new Error(`demo office exited before stop was requested (${reason})`);
+  }
 }
 
 function stopOffice() {

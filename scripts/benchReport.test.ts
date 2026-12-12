@@ -173,6 +173,20 @@ it('confirms owned office exit and port release while browser close is pending',
   expect(report.status).toBe('complete');
 }, 70_000);
 
+it.each([
+  ['demo-exits-after-sample', 'code 0'],
+  ['demo-signaled-after-sample', 'signal SIGTERM'],
+])('keeps the measurement but reports an unexpected office exit: %s', (phase, exit) => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_PHASE: phase,
+  });
+  expect(child.status).toBe(1);
+  expect(child.stdout).not.toContain('fixture office stopped');
+  expect(child.stdout).toContain('fixture port released');
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 1, error: `demo office exited before stop was requested (${exit})` });
+  expect(report.locations[0].runs[0].fps).toBe(50);
+}, 70_000);
+
 it.runIf(process.platform === 'win32')('does not remove home or publish complete after failed taskkill', () => {
   const { child, report } = benchmark(undefined, undefined, '0', 1, {
     BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_PHASE: 'taskkill-failed',
