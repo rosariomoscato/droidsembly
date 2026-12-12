@@ -8,25 +8,28 @@ import { writeReport } from './benchSteps.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 
-function benchmark(failAt?: number, interruptAt?: number, visits = '0,1', runs = 1) {
+function benchmark(failAt?: number, interruptAt?: number, visits = '0,1', runs = 1, env: NodeJS.ProcessEnv = {}, profile = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-report-test-'));
   const out = path.join(dir, 'report.json');
   try {
     const child = spawnSync(process.execPath, [
       '--import', pathToFileURL(path.join(scripts, 'benchFixture.mjs')).href, path.join(scripts, 'bench.mjs'),
-      '--url', 'http://benchmark.invalid', '--visit', visits, '--runs', String(runs), '--warmup', '0',
+      ...(env.BENCH_FIXTURE_OWNED ? ['--standard', '--port', '19439', '--settle', '0'] : ['--url', 'http://benchmark.invalid']),
+      ...(profile ? ['--profile'] : []), '--visit', visits, '--runs', String(runs), '--warmup', '0',
       '--seconds', '0.001', '--out', out,
     ], {
       encoding: 'utf8',
       timeout: 60_000,
-      env: { ...process.env, BENCH_FIXTURE_FAIL_AT: String(failAt ?? Infinity), BENCH_FIXTURE_INTERRUPT_AT: String(interruptAt ?? Infinity) },
+      env: { ...process.env, BENCH_FIXTURE_FAIL_AT: String(failAt ?? Infinity), BENCH_FIXTURE_INTERRUPT_AT: String(interruptAt ?? Infinity), ...env },
     });
     expect(child.error).toBeUndefined();
     expect(fs.existsSync(out), `CLI exit ${child.status}:\n${child.stdout}\n${child.stderr}`).toBe(true);
     const report = JSON.parse(fs.readFileSync(out, 'utf8'));
     const checkpoint = child.stdout.split(/\r?\n/).find((line) => line.startsWith('checkpoint: '))?.slice('checkpoint: '.length);
-    expect(fs.readdirSync(dir)).toEqual(['report.json']);
-    return { child, report, checkpoint: checkpoint && checkpoint !== 'missing' ? JSON.parse(checkpoint) : null };
+    const files = fs.readdirSync(dir);
+    expect(files.filter((file) => !file.endsWith('.cpuprofile'))).toEqual(['report.json']);
+    const profiles = files.filter((file) => file.endsWith('.cpuprofile')).map((file) => JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')));
+    return { child, report, checkpoint: checkpoint && checkpoint !== 'missing' ? JSON.parse(checkpoint) : null, profiles };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -94,6 +97,82 @@ it('retains the previous checkpoint and records a controlled interruption', () =
   expect(report).toMatchObject({ status: 'incomplete', plannedVisits: plan, completedVisits: 1, failedVisits: 1, error: 'interrupted by SIGINT' });
   expect(report.locations[0].runs).toEqual(checkpoint.locations[0].runs);
   expect(report.locations[1].failures).toEqual([{ run: 1, reason: 'interrupted by SIGINT' }]);
+}, 70_000);
+
+it('overrides both inherited alias families when starting its own standard demo', () => {
+  const { child } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1',
+    DROIDSEMBLY_HOME: 'inert-canonical', SWARM_HOME: 'inert-legacy',
+    DROIDSEMBLY_PORT: '19440', SWARM_PORT: '19441',
+    DROIDSEMBLY_HOST: '192.0.2.1', SWARM_HOST: '192.0.2.2',
+    DROIDSEMBLY_DEMO: '0', SWARM_DEMO: '0',
+    DROIDSEMBLY_DEMO_FLOORS: '8', SWARM_DEMO_FLOORS: '9',
+    DROIDSEMBLY_DEMO_AGENTS: '12', SWARM_DEMO_AGENTS: '13',
+    DROIDSEMBLY_PREVIEW_PORT: '19442', SWARM_PREVIEW_PORT: '19443',
+  });
+  const fixture = child.stdout.split(/\r?\n/).find((line) => line.startsWith('office fixture: '));
+  const { args, env } = JSON.parse(fixture!.slice('office fixture: '.length));
+  expect(args).toEqual(['--import', 'tsx', 'server/index.ts', '--demo']);
+  for (const prefix of ['DROIDSEMBLY', 'SWARM']) {
+    expect(path.dirname(env[`${prefix}_HOME`])).toBe(os.tmpdir());
+    expect(env[`${prefix}_HOME`]).toBe(env.SWARM_HOME);
+    expect(env[`${prefix}_PORT`]).toBe('19439');
+    expect(env[`${prefix}_HOST`]).toBe('127.0.0.1');
+    expect(env[`${prefix}_DEMO`]).toBe('1');
+    for (const key of ['DEMO_FLOORS', 'DEMO_AGENTS', 'PREVIEW_PORT']) expect(env[`${prefix}_${key}`]).toBeUndefined();
+  }
+}, 70_000);
+
+it('retains measurements when profile export and context close both fail', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_PROFILE_FAIL: '1', BENCH_FIXTURE_CONTEXT_FAIL: '1',
+  }, true);
+  expect(child.status).toBe(1);
+  expect(child.stdout).toContain('fixture context closed');
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 1, failedVisits: 1 });
+  expect(report.locations[0].runs[0]).toMatchObject({ fps: 50, heapMB: 50 });
+  expect(report.locations[0].failures[0].reason).toMatch(/fixture profile export failed[\s\S]*fixture context close failed/);
+}, 70_000);
+
+it('does not query an occupied port if the owned demo exits before announcing readiness', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_DEMO_EXITS: '1',
+  });
+  expect(child.status).toBe(1);
+  expect(child.stdout).not.toContain('fixture office state requested');
+  expect(child.stdout).not.toContain('fixture office stopped');
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 0, error: 'the office exited (0)' });
+}, 70_000);
+
+it('closes a context when a visit fails before measurement', () => {
+  const { child } = benchmark(1, undefined, '0');
+  expect(child.stdout).toContain('fixture context closed');
+}, 70_000);
+
+it('keeps a distinct CPU profile for each repeat', () => {
+  const { child, profiles } = benchmark(undefined, undefined, '0', 2, {}, true);
+  expect(child.status).toBe(0);
+  expect(profiles).toEqual(expect.arrayContaining([{ visit: 1 }, { visit: 2 }]));
+}, 70_000);
+
+it('cleans up the browser and owned office if report rename fails', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_RENAME_FAIL: '1', BENCH_FIXTURE_BROWSER_FAIL: '1',
+  });
+  expect(child.status).toBe(1);
+  expect(child.stderr).toContain('fixture rename failed');
+  expect(child.stdout).toContain('fixture browser closed');
+  expect(child.stdout.match(/fixture office stopped/g)).toHaveLength(1);
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 0 });
+}, 70_000);
+
+it('does not publish complete when browser teardown fails after measurement', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_BROWSER_FAIL: '1',
+  });
+  expect(child.status).toBe(1);
+  expect(child.stdout.match(/fixture office stopped/g)).toHaveLength(1);
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 1, error: 'fixture browser close failed' });
 }, 70_000);
 
 it('keeps the last published snapshot if serialization fails', () => {

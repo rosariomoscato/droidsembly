@@ -18,7 +18,7 @@ export function writeReport(out, report) {
 export function portProblem(port) {
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return `${port} is not a port`;
   if (port === 4317 || port === 5317) return `${port} is the live office's port`;
-  if (port >= 6300 && port <= 6399) return `${port} is in the floors' preview range (6300-6399)`;
+  if (port >= 6300 && port <= 6499) return `${port} is in the office preview range (6300-6499)`;
   return null;
 }
 
