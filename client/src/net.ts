@@ -6,6 +6,7 @@ import { hitchWs } from './hitches';
 
 let retry = 0;
 let socket: WebSocket | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let sentWatch = '';
 
 /** Tells the office what this tab shows (watch.ts) whenever that changes, so it sends only the lines it needs. */
@@ -66,6 +67,7 @@ function reloadForNewCommit(commit: string): boolean {
 }
 
 export function connect() {
+  if (socket || retryTimer !== null) return;
   // subscribed here, not as the module loads: the store imports this module (through presence) before it exists
   if (!watching) {
     watching = true;
@@ -75,6 +77,7 @@ export function connect() {
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
   socket = ws;
   ws.onopen = () => {
+    if (socket !== ws) return;
     retry = 0;
     sentWatch = '';
     opens++;
@@ -82,6 +85,7 @@ export function connect() {
     sendWatch();
   };
   ws.onmessage = (e) => {
+    if (socket !== ws) return;
     const bytes = typeof e.data === 'string' ? e.data.length : 0;
     wsTraffic.in += bytes;
     const from = performance.now();
@@ -107,11 +111,16 @@ export function connect() {
     hitchWs(type, bytes, performance.now() - from); // the hitch recorder: what each message cost to apply
   };
   ws.onclose = () => {
+    if (socket !== ws) return;
+    socket = null;
     const s = useStore.getState();
-    s.setConnected(false);
     // A drop while the office updates itself is the restart: say so, and look for it coming back sooner.
     const restarting = s.restarting || restartExpected(s.officeUpdate);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, Math.min(restarting ? 2000 : 8000, 500 * 2 ** retry++));
+    s.setConnected(false);
     if (restarting !== s.restarting) s.setRestarting(restarting);
-    setTimeout(connect, Math.min(restarting ? 2000 : 8000, 500 * 2 ** retry++));
   };
 }
