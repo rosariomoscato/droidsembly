@@ -130,6 +130,7 @@ function interrupt() {
 }
 
 let visits = 0;
+const stampsByVisit = JSON.parse(process.env.BENCH_FIXTURE_STAMPS ?? 'null');
 const locator = {
   or: () => locator,
   first: () => locator,
@@ -159,7 +160,10 @@ export const chromium = {
         evaluate: async (fn) => {
           const source = fn.toString();
           if (source.includes('swarmHitches?.clear')) return { decisions: 0 };
-          if (source.includes('return { stamps:')) return { stamps: [0, 20, 40], readouts: [{ calls: 100, triangles: 200 }] };
+          if (source.includes('return { stamps:')) return {
+            stamps: stampsByVisit?.[visits - 1] ?? [0, 20, 40],
+            readouts: [{ calls: stampsByVisit ? visits * 100 : 100, triangles: 200 }],
+          };
           return null;
         },
       }),

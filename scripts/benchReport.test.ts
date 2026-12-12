@@ -99,6 +99,51 @@ it('retains the previous checkpoint and records a controlled interruption', () =
   expect(report.locations[1].failures).toEqual([{ run: 1, reason: 'interrupted by SIGINT' }]);
 }, 70_000);
 
+const noFrameIntervals = 'no valid frame intervals were recorded';
+
+it.each([[[]], [[0]]])('does not count a visit without frame intervals (%j)', (stamps: number[]) => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_STAMPS: JSON.stringify([stamps]),
+  });
+  expect(child.status).toBe(1);
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 0, failedVisits: 1 });
+  const [location] = report.locations;
+  expect(location.runs).toEqual([]);
+  expect(location.median).toMatchObject({ fps: null, drawCalls: null, heapMB: null });
+  expect(location.failures).toMatchObject([{
+    run: 1, reason: noFrameIntervals,
+    sample: {
+      floor: 0, frames: 0, fps: 0, frameMs: { p95: null }, renderer: { calls: 100, triangles: 200 },
+      heapMB: 50, audioNodes: 0, ws: { bytesPerSecond: 0 }, errors: [],
+    },
+  }]);
+}, 70_000);
+
+it('retains invalid and valid repeats but uses only valid data for the median', () => {
+  const { child, report, checkpoint } = benchmark(undefined, undefined, '0', 3, {
+    BENCH_FIXTURE_STAMPS: JSON.stringify([[], [0, 20], [5, 5]]),
+  });
+  expect(child.status).toBe(1);
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 1, failedVisits: 2 });
+  expect(checkpoint).toMatchObject({ status: 'incomplete', completedVisits: 0, failedVisits: 1 });
+  const [location] = report.locations;
+  expect(location.runs).toMatchObject([{ run: 2, frames: 1, fps: 50 }]);
+  expect(location.median).toMatchObject({ fps: 50, frameMsP95: 20, drawCalls: 200 });
+  expect(location.failures).toMatchObject([
+    { run: 1, reason: noFrameIntervals, sample: { frames: 0, renderer: { calls: 100 } } },
+    { run: 3, reason: noFrameIntervals, sample: { frames: 1, frameMs: { p95: 0 }, renderer: { calls: 300 } } },
+  ]);
+}, 70_000);
+
+it('accepts a positive frame interval even if the rounded FPS is zero', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_STAMPS: JSON.stringify([[0, 30_000]]),
+  });
+  expect(child.status).toBe(0);
+  expect(report).toMatchObject({ status: 'complete', completedVisits: 1, failedVisits: 0 });
+  expect(report.locations[0].runs).toMatchObject([{ frames: 1, fps: 0 }]);
+}, 70_000);
+
 it('overrides both inherited alias families when starting its own standard demo', () => {
   const { child } = benchmark(undefined, undefined, '0', 1, {
     BENCH_FIXTURE_OWNED: '1',

@@ -39,6 +39,7 @@ const HELP = `
     --label <text>              a name for this run, kept in the report ("before", "after")
     --out <file>                where the JSON report goes (default a file in the temp folder)
                                 checkpointed after each visit; status is incomplete until all visits succeed.
+                                Visits without a valid frame interval retain diagnostics but are excluded from medians.
                                 Visits with measured metrics and a profile/cleanup error count in both totals.
                                 plannedVisits is null until the office answers. Failed/interrupted runs exit nonzero.
                                 Forced kills cannot save an in-flight visit; power loss may also lose buffered writes.
@@ -383,6 +384,11 @@ async function measureVisit(context, floor, failures, save) {
     ? Object.fromEntries(Object.keys(readouts[readouts.length - 1]).filter((k) => typeof readouts[readouts.length - 1][k] === 'number').map((k) => [k, median(readouts.map((r) => r[k]))]))
     : null;
   const frameNumbers = frameStats(data.stamps);
+  const hasFrameInterval = data.stamps.some((stamp, i) => {
+    const previous = data.stamps[i - 1];
+    return Number.isFinite(previous) && Number.isFinite(stamp) && stamp > previous;
+  });
+  const sampleError = hasFrameInterval ? null : 'no valid frame intervals were recorded';
   const result = {
     floor,
     ...frameNumbers,
@@ -396,14 +402,14 @@ async function measureVisit(context, floor, failures, save) {
     errors,
   };
   // Stop was requested at the usual boundary; its export can take much longer than the sample.
-  if (pendingProfile) save(result);
+  if (pendingProfile) save(result, sampleError);
   const profile = await pendingProfile;
   await cdp.send('HeapProfiler.collectGarbage').catch(() => undefined);
   await sleep(300);
   const heap = await cdp.send('Runtime.getHeapUsage').catch(() => null);
   result.heapMB = heap ? Math.round((heap.usedSize / 2 ** 20) * 10) / 10 : null;
   result.audioNodes = audio ? audioNodes : null;
-  save(result);
+  save(result, sampleError);
   return profile;
 }
 
@@ -439,10 +445,16 @@ function checkpoint() {
 
 function failVisit(reason) {
   if (!activeVisit) return;
-  const { location, run } = activeVisit;
-  location.failures.push({ run, reason });
+  const { location, run, failure } = activeVisit;
+  if (failure) {
+    failure.reason += `\n${reason}`;
+    return failure;
+  }
+  const entry = { run, reason };
+  location.failures.push(entry);
   report.failedVisits++;
-  activeVisit = null;
+  activeVisit.failure = entry;
+  return entry;
 }
 
 // Checkpoint immediately and stop the office without waiting on the browser.
@@ -526,23 +538,27 @@ async function runBenchmark() {
       const busy = (await officeState())?.agents.filter((a) => a.status === 'working' || a.status === 'preparing').length ?? null;
       if (interrupted) return;
       let run;
-      const failure = await visit(browser, floor, r + 1, (sample) => {
+      const failure = await visit(browser, floor, r + 1, (sample, sampleError) => {
         if (interrupted) return;
-        if (!run) {
+        if (sampleError) {
+          const entry = activeVisit.failure ?? failVisit(sampleError);
+          entry.sample = { ...sample, busy };
+        } else if (!run) {
           report.completedVisits++;
           runs.push({ ...sample, busy, run: r + 1 });
         } else {
           Object.assign(runs.at(-1), sample);
         }
         run = sample;
-        location.median = medianRun(runs);
+        if (!sampleError) location.median = medianRun(runs);
         checkpoint();
       });
       if (interrupted) return;
       if (failure !== null) failVisit(failure);
+      const reason = activeVisit.failure?.reason;
       activeVisit = null;
       checkpoint();
-      if (failure !== null) console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1} failed: ${failure.split('\n')[0]}`);
+      if (reason) console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1} failed: ${reason.split('\n')[0]}`);
       if (!run) continue;
       const h = run.hitches;
       if (h) console.log(`  ${floor ? `floor ${floor}` : 'lobby  '} run ${r + 1}: worst frame ${run.frameMs.max} ms, ${run.frameMs.over100} frames over 100 ms; recorded ${h.frames} hitches (${h.causes.map(([c, n]) => `${n} ${c}`).join(', ') || 'none'}), ${h.programsLinked} programs linked, ${h.dprSteps} DPR steps, ${h.gfxChanges} tier changes${run.route ? `, ${run.route.legs} legs walked` : ''}`);
