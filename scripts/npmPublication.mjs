@@ -4,6 +4,12 @@ import { createHash } from 'node:crypto';
 const registry = 'https://registry.npmjs.org';
 export const publicationBudgetMs = 300_000;
 
+export class PublicationTimeoutError extends Error {
+  constructor() {
+    super('Publication accepted but public availability not confirmed within five minutes. Do not republish or rerun Release; inspect registry state read-only.');
+  }
+}
+
 function endpoint(name, suffix = '') {
   assert.equal(name, 'droidsembly', 'Only this public package may be verified');
   return `${registry}/${encodeURIComponent(name)}${suffix}`;
@@ -99,7 +105,7 @@ export async function waitForPublication(expected, {
   const deadline = now() + publicationBudgetMs;
   for (let attempt = 1; ; attempt++) {
     const left = deadline - now();
-    if (left <= 0) throw new Error('Publication accepted but public availability not confirmed within five minutes. Do not republish or rerun Release; inspect registry state read-only.');
+    if (left <= 0) throw new PublicationTimeoutError();
     const result = await inspectPublication(expected, fetcher, left);
     observe({ attempt, available: result.available, reason: result.reason, channels: result.channels });
     assert.ok(now() <= deadline, 'Availability observation exceeded its five-minute budget');

@@ -19,6 +19,9 @@ export interface PublicationResult extends PublicationObservation {
   sha256?: string;
 }
 export const publicationBudgetMs: number;
+export class PublicationTimeoutError extends Error {
+  constructor();
+}
 export function integrity(bytes: Uint8Array): string;
 export function assertNextAlignment(expected: PublicationSnapshot, channels: Record<string, string>, completed?: boolean): void;
 export function capturePublication(expected: PublicationIdentity, fetcher?: typeof fetch): Promise<PublicationSnapshot>;
