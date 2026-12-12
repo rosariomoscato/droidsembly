@@ -38,6 +38,7 @@ export function cpuStats(before: Record<string, number> | null, after: Record<st
 export function wsStats(frames: WsFrame[], seconds: number): WsStats;
 export function eventType(payload: string): string;
 export function medianRun(runs: BenchRun[]): Record<string, number | null>;
+export function writeReport(out: string, report: unknown): void;
 export interface RouteSpot {
   id: string;
   x: number;
