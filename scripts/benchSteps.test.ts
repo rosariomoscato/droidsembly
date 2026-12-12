@@ -7,6 +7,7 @@ describe('the benchmark', () => {
     expect(portProblem(4317)).toContain('live office');
     expect(portProblem(5317)).toContain('live office');
     expect(portProblem(6305)).toContain('preview');
+    expect(portProblem(6499)).toContain('preview');
     expect(portProblem(0)).toContain('not a port');
   });
 
