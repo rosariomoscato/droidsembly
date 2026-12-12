@@ -144,6 +144,44 @@ it('does not query an occupied port if the owned demo exits before announcing re
   expect(report).toMatchObject({ status: 'incomplete', completedVisits: 0, error: 'the office exited (0)' });
 }, 70_000);
 
+it('waits for the owned demo’s actual localhost banner split across chunks', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_PHASE: 'banner',
+  });
+  expect(child.status).toBe(0);
+  expect(child.stdout).toMatch(/office:.*on http:\/\/localhost:19439 {2}\(DEMO MODE: fake GitHub \+ fake agents\)[\s\S]*fixture office state requested/);
+  expect(child.stdout).not.toContain('fixture premature state request');
+  expect(report.status).toBe('complete');
+}, 70_000);
+
+it.each(['profile-stop', 'profile-write', 'context-close'])('checkpoints the samples before interruption during %s', (phase) => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, { BENCH_FIXTURE_PHASE: phase }, true);
+  expect(child.status).toBe(130);
+  expect(child.stdout).toContain('fixture checkpoint before signal: 1');
+  expect(report).toMatchObject({ status: 'incomplete', completedVisits: 1, failedVisits: 1, error: 'interrupted by SIGINT' });
+  expect(report.locations[0].runs[0]).toMatchObject({ fps: 50, frames: 2, heapMB: phase === 'profile-stop' ? null : 50 });
+}, 70_000);
+
+it('confirms owned office exit and port release while browser close is pending', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_PHASE: 'browser-pending',
+  });
+  expect(child.status).toBe(0);
+  expect(child.stdout).toContain('fixture browser close settled: released=true');
+  expect(child.stdout).toContain('fixture home removed: exit=0, released=true');
+  expect(child.stdout).toContain('fixture complete published: exit=0, released=true');
+  expect(report.status).toBe('complete');
+}, 70_000);
+
+it.runIf(process.platform === 'win32')('does not remove home or publish complete after failed taskkill', () => {
+  const { child, report } = benchmark(undefined, undefined, '0', 1, {
+    BENCH_FIXTURE_OWNED: '1', BENCH_FIXTURE_PHASE: 'taskkill-failed',
+  });
+  expect(child.status).toBe(1);
+  expect(child.stdout).not.toContain('fixture home removed');
+  expect(report).toMatchObject({ status: 'incomplete', error: 'could not stop demo office (taskkill exit 1)' });
+}, 70_000);
+
 it('closes a context when a visit fails before measurement', () => {
   const { child } = benchmark(1, undefined, '0');
   expect(child.stdout).toContain('fixture context closed');

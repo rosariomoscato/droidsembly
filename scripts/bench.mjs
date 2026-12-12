@@ -8,9 +8,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { finished } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 import { chromium } from '@playwright/test';
 import { officeOverrides } from '../bin/environment.js';
+import { assertPortReleased } from './smokeRestart.mjs';
 import { cpuStats, eventType, floorsToVisit, frameStats, median, medianRun, parseReadout, portProblem, routeTour, writeReport, wsStats, yawTo } from './benchSteps.mjs';
 
 const HELP = `
@@ -86,6 +88,9 @@ const git = (...args) => spawnSync('git', args, { cwd: root, encoding: 'utf8', w
 // ---------- the office ----------
 
 let server = null;
+let serverClosed;
+let officeLogClosed;
+let officeCleanup;
 let home = null;
 let stopping = false;
 let demoReady = false;
@@ -116,6 +121,7 @@ function startOffice() {
     windowsHide: true,
     detached: process.platform !== 'win32', // its own process group, so stopping it takes its children too
   });
+  serverClosed = new Promise((resolve) => server.once('close', resolve));
   server.on('error', (err) => { spawnError = err; });
   let pending = '';
   server.stdout.setEncoding('utf8');
@@ -123,19 +129,21 @@ function startOffice() {
     const lines = (pending + data).split('\n');
     pending = lines.pop();
     for (const line of lines) {
-      if (!line.includes(`on ${base}  (`) || !line.includes('DEMO MODE')) continue;
+      if (!line.includes(`on http://localhost:${port}  (DEMO MODE: fake GitHub + fake agents`)) continue;
       demoReady = true;
       process.stdout.write(`office:${line}\n`);
     }
   });
   // The office's own output goes to a log beside its state, so the report stays readable; it's printed if it fails.
   const log = fs.createWriteStream(path.join(home, 'office.log'));
-  server.stdout.pipe(log);
-  server.stderr.pipe(log);
+  server.stdout.pipe(log, { end: false });
+  server.stderr.pipe(log, { end: false });
+  server.once('close', () => log.end());
+  officeLogClosed = finished(log).then(() => null, (err) => err);
   server.on('exit', (code) => code && !stopping && console.error(`the office exited with code ${code}:\n${fs.readFileSync(path.join(home, 'office.log'), 'utf8').slice(-4000)}`));
 }
 
-function stopServer() {
+function requestServerStop() {
   if (!server?.pid || stopping || server.exitCode !== null || server.signalCode !== null) return;
   stopping = true;
   if (process.platform === 'win32') {
@@ -149,9 +157,23 @@ function stopServer() {
     }
   }
 }
+
+async function closeOffice() {
+  requestServerStop();
+  await serverClosed;
+  if (demoReady) await assertPortReleased(num(values.port));
+  const logError = await officeLogClosed;
+  if (logError) throw logError;
+  if (home) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+}
+
+function stopOffice() {
+  return officeCleanup ??= closeOffice();
+}
+
 process.on('exit', () => {
   try {
-    stopServer();
+    requestServerStop();
   } catch (err) {
     console.error(err);
     if (!process.exitCode) process.exitCode = 1;
@@ -230,17 +252,16 @@ async function walkRoute(page, ms) {
 
 const reasonFor = (err) => String(err?.message ?? err);
 
-async function visit(browser, floor, run) {
+async function visit(browser, floor, run, save) {
   const failures = [];
   let context;
-  let result;
   try {
     context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: num(values.scale) });
-    result = await measureVisit(context, floor, failures);
-    if (result.profile) {
+    const profile = await measureVisit(context, floor, failures, save);
+    if (profile) {
       const suffix = run === 1 ? '' : `-run${run}`;
       try {
-        fs.writeFileSync(`${out.replace(/\.json$/, '')}-floor${floor}${suffix}.cpuprofile`, JSON.stringify(result.profile));
+        fs.writeFileSync(`${out.replace(/\.json$/, '')}-floor${floor}${suffix}.cpuprofile`, JSON.stringify(profile));
       } catch (err) {
         failures.push(`profile export: ${reasonFor(err)}`);
       }
@@ -254,10 +275,10 @@ async function visit(browser, floor, run) {
       failures.push(`context close: ${reasonFor(err)}`);
     }
   }
-  return { result: result?.metrics, failure: failures.length ? failures.join('\n') : null };
+  return failures.length ? failures.join('\n') : null;
 }
 
-async function measureVisit(context, floor, failures) {
+async function measureVisit(context, floor, failures, save) {
   const page = await context.newPage();
   // Where the elevator lets you out, looking into the floor over the desks.
   const view = JSON.stringify({ floor, x: 0, z: 10.4, yaw: 0, pitch: -0.12 });
@@ -346,14 +367,11 @@ async function measureVisit(context, floor, failures) {
   });
   recording = false;
   const after = await metrics();
-  const profile = values.profile ? await cdp.send('Profiler.stop').then((r) => r.profile).catch((err) => {
+  const pendingProfile = values.profile ? cdp.send('Profiler.stop').then((r) => r.profile).catch((err) => {
     failures.push(`profile stop: ${reasonFor(err)}`);
     return null;
   }) : null;
 
-  await cdp.send('HeapProfiler.collectGarbage').catch(() => undefined);
-  await sleep(300);
-  const heap = await cdp.send('Runtime.getHeapUsage').catch(() => null);
   const readouts = data.readouts.map((r) => (typeof r === 'string' ? parseReadout(r) : r)).filter(Boolean);
   const renderer = readouts.length
     ? Object.fromEntries(Object.keys(readouts[readouts.length - 1]).filter((k) => typeof readouts[readouts.length - 1][k] === 'number').map((k) => [k, median(readouts.map((r) => r[k]))]))
@@ -364,14 +382,23 @@ async function measureVisit(context, floor, failures) {
     ...frameNumbers,
     cpu: cpuStats(before, after, frameNumbers.frames),
     renderer,
-    heapMB: heap ? Math.round((heap.usedSize / 2 ** 20) * 10) / 10 : null,
+    heapMB: null,
     audioNodes: audio ? audioNodes : null,
     ws: { snapshotBytes, ...wsStats(frames, seconds) },
     route: walked,
     hitches,
     errors,
   };
-  return { metrics: result, profile };
+  // Stop was requested at the usual boundary; its export can take much longer than the sample.
+  if (pendingProfile) save(result);
+  const profile = await pendingProfile;
+  await cdp.send('HeapProfiler.collectGarbage').catch(() => undefined);
+  await sleep(300);
+  const heap = await cdp.send('Runtime.getHeapUsage').catch(() => null);
+  result.heapMB = heap ? Math.round((heap.usedSize / 2 ** 20) * 10) / 10 : null;
+  result.audioNodes = audio ? audioNodes : null;
+  save(result);
+  return profile;
 }
 
 // ---------- the run ----------
@@ -396,6 +423,7 @@ const report = {
 };
 let browser = null;
 let activeVisit = null;
+let interrupted = false;
 
 function checkpoint() {
   report.at = new Date().toISOString();
@@ -411,17 +439,25 @@ function failVisit(reason) {
   activeVisit = null;
 }
 
-// Synchronous checkpointing also works when the browser or office is stuck.
+// Checkpoint immediately and stop the office without waiting on the browser.
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
-  process.on(signal, () => {
+  process.on(signal, async () => {
+    if (interrupted) return;
+    interrupted = true;
     try {
       report.error = `interrupted by ${signal}`;
       report.status = 'incomplete';
       failVisit(report.error);
       checkpoint();
-    } finally {
-      process.exit(code);
+    } catch (err) {
+      console.error(reasonFor(err));
     }
+    try {
+      await stopOffice();
+    } catch (err) {
+      console.error(reasonFor(err));
+    }
+    process.exit(code);
   });
 }
 
@@ -429,6 +465,7 @@ async function runBenchmark() {
   startOffice();
   let state = null;
   for (let i = 0; i < 240 && !state; i++) {
+    if (interrupted) return;
     if (spawnError) throw spawnError;
     if (server && (server.exitCode !== null || server.signalCode !== null)) throw new Error(`the office exited (${server.exitCode ?? server.signalCode})`);
     // A listener already on the reserved port is not our office.
@@ -455,6 +492,7 @@ async function runBenchmark() {
   checkpoint();
   console.log(`measuring ${visits.map((f) => (f ? `floor ${f}` : 'the lobby')).join(', ')} of ${floors} floors, ${state.agents.length} people, ANGLE ${angle}`);
   if (server) await sleep(num(values.settle) * 1000);
+  if (interrupted) return;
 
   browser = await chromium.launch({
     headless: true,
@@ -477,14 +515,24 @@ async function runBenchmark() {
   for (const location of report.locations) {
     const { floor, runs } = location;
     for (let r = 0; r < runsPerFloor; r++) {
+      if (interrupted) return;
       activeVisit = { location, run: r + 1 };
       const busy = (await officeState())?.agents.filter((a) => a.status === 'working' || a.status === 'preparing').length ?? null;
-      const { result: run, failure } = await visit(browser, floor, r + 1);
-      if (run) {
-        runs.push({ ...run, busy, run: r + 1 });
+      if (interrupted) return;
+      let run;
+      const failure = await visit(browser, floor, r + 1, (sample) => {
+        if (interrupted) return;
+        if (!run) {
+          report.completedVisits++;
+          runs.push({ ...sample, busy, run: r + 1 });
+        } else {
+          Object.assign(runs.at(-1), sample);
+        }
+        run = sample;
         location.median = medianRun(runs);
-        report.completedVisits++;
-      }
+        checkpoint();
+      });
+      if (interrupted) return;
       if (failure !== null) failVisit(failure);
       activeVisit = null;
       checkpoint();
@@ -510,14 +558,12 @@ try {
     checkpoint();
   }
 } finally {
-  for (const cleanup of [() => browser?.close(), stopServer]) {
-    try {
-      await cleanup();
-    } catch (err) {
-      const reason = reasonFor(err);
-      report.error = report.error === null ? reason : `${report.error}\ncleanup: ${reason}`;
-      console.error(reason);
-    }
+  const results = await Promise.allSettled([stopOffice(), Promise.resolve().then(() => browser?.close())]);
+  for (const result of results) {
+    if (result.status === 'fulfilled') continue;
+    const reason = reasonFor(result.reason);
+    report.error = report.error === null ? reason : `${report.error}\ncleanup: ${reason}`;
+    console.error(reason);
   }
 }
 if (report.error === null && report.plannedVisits?.length && report.completedVisits === report.plannedVisits.length && report.failedVisits === 0) report.status = 'complete';
@@ -531,8 +577,3 @@ for (const l of report.locations) {
 }
 console.log(`${report.status}: ${report.completedVisits}/${report.plannedVisits?.length ?? '?'} visits completed, ${report.failedVisits} failed`);
 console.log(`\nreport: ${out}`);
-try {
-  if (home) fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-} catch {
-  // Windows may hold the stopped office's files a little longer; it's only a temp folder
-}
