@@ -29,6 +29,23 @@ DROIDSEMBLY_HOME="$TMPDIR/droidsembly-docs-demo" DROIDSEMBLY_PORT=4419 DROIDSEMB
 
 Choose other unused ports when necessary. For an installed package, apply the same dedicated `DROIDSEMBLY_HOME`, `DROIDSEMBLY_PORT` and loopback-host settings before selecting its `--demo` flag; the package has no Vite port. These examples are instructions only: they do not prove provider sign-in or real-project safety.
 
+For a large demo, first run `npm run build`, then use the direct server entry point below. The checkout launcher accepts `--demo` but does not forward `--floors` or `--agents`; those scale flags are supported by `server/index.ts`.
+
+**Windows — PowerShell**
+
+```powershell
+$env:DROIDSEMBLY_HOME = Join-Path $env:TEMP 'droidsembly-large-demo'
+$env:DROIDSEMBLY_PORT = '4429'
+$env:DROIDSEMBLY_HOST = '127.0.0.1'
+node --import tsx server/index.ts --demo --floors 10 --agents 15
+```
+
+**macOS / Linux**
+
+```bash
+DROIDSEMBLY_HOME="${TMPDIR:-/tmp}/droidsembly-large-demo" DROIDSEMBLY_PORT="4429" DROIDSEMBLY_HOST="127.0.0.1" node --import tsx server/index.ts --demo --floors 10 --agents 15
+```
+
 ## How an issue flows through the office
 
 1. **Backlog.** An issue is assigned to an agent, either by you (Kanban, terminal panel or manager's console) or automatically when **auto-assign** is on for that floor. Every agent can take any task, and auto-assign keeps them all busy while there's work that can start. Finishing beats starting: PRs waiting for QA or for fixes go before new issues.
@@ -86,7 +103,7 @@ The rest of their look is seeded from their id (hair, glasses, outfit, build and
 
 The curved bank of screens behind reception in the lobby shows how the company is doing, per floor and in total: the pipeline (issues ready to start, being built, in QA, being fixed, ready to merge, needing you), PRs merged today and in the last hour with a 24-hour chart, median lead time (issue to merge) and QA wait over the last 24 hours, GitHub's checks (pass rate and median duration over 7 days), who's busy, idle or in error, and today's cost per floor. The cost is an estimate from the cost finished sessions report. Each floor's team sign carries a compact line of its own numbers. The manager's console → **Mission control** has the same numbers as a table.
 
-The bottom middle screen shows Claude's usage meter when Claude usage data is available: normal, pacing or paused, the limit and how full it was at the last warning, and when it resets. Provider-specific usage observations appear in the usage view; a total is shown as shared only when the provider association is confirmed, not as an inferred aggregate. Unavailable values remain unavailable. While the office paces itself, `E` on the meter resumes full speed (after asking).
+The bottom middle screen shows the aggregate AI usage meter: normal, pacing or paused reflects the most restrictive active provider quota (paused before pacing), with the latest warning's limit, fill and reset time. Provider-specific usage observations appear in the usage view; individual limits are not added together and a shared quota is shown only when the provider association is confirmed. Unavailable values remain unavailable. While the office paces itself, `E` on the meter resumes full speed (after asking).
 
 When a PR needs you, or an agent has been stuck on an error for more than 10 minutes, the beacon on top of the wall and on that floor's sign spins red and a calm chime plays (at most every 30 seconds, under Alerts). `E` on either opens the console at that card, with what you can do about it. The beacon stops once it's handled.
 
@@ -95,8 +112,8 @@ The server works the numbers out from what it already knows plus a rolling week 
 ## Models and usage
 
 - New terminal offices propose **OpenCode V2** with an empty model, so OpenCode selects its own configured default. Settings sets the default coding agent, its model and effort; the Team tab overrides them per agent. Claude Code uses `claude-opus-5-5` at medium effort when selected or when a legacy office retains that default. Codex and OpenCode use their own model/variant rules. The CEO defaults to OpenCode in Real terminals, can use Claude Code instead, and cannot use Codex. The Agent SDK runtime remains Claude-only.
-- Agents use the subscription or API/local model configured for their selected provider. The server removes `ANTHROPIC_API_KEY` and inherited `CLAUDE_*` / `ANTHROPIC_*` variables before starting sessions; Claude Code uses its own login, while Codex and OpenCode use their own sign-in or configured model server. Provider usage is reported independently, and does not imply a shared Claude quota.
-- By default every agent with work runs at once; set a **Session limit** in the manager's console to cap it. Usage is keyed by provider, account/access identity and any explicitly confirmed shared quota; independent quotas are not aggregated. A provider warning paces only new work on that quota, while a hard limit holds the work that needs it; missing observations are not zero, unlimited or proof of remaining quota.
+- Agents use the subscription or API/local model configured for their selected provider. The server removes `ANTHROPIC_API_KEY` and inherited `CLAUDE_*` / `ANTHROPIC_*` variables before starting sessions; Claude Code uses its own login, while Codex and OpenCode use their own sign-in or configured model server. Provider usage is reported independently, and does not imply a shared quota or aggregate billing.
+- By default every agent with work runs at once; set a **Session limit** in the manager's console to cap it. Usage is keyed by provider, account/access identity and any explicitly confirmed shared quota; independent limits are not added together. The aggregate meter reports the most restrictive state, while pacing and hard limits affect only work using the affected quota; missing observations are not zero, unlimited or proof of remaining quota.
 
 ## Agents' terminals
 
@@ -161,7 +178,7 @@ The office is made to stay smooth with many floors and full teams: ten floors of
 - **Instanced batches.** A floor's repeated parts (desks, chairs, props and everyone's body parts) are drawn as one instanced mesh per shape (`client/src/world/batch.ts`), each instance in its own colour, with ink outlines and shadows. Every part keeps an invisible stand-in where it always was, so it moves, hides and is aimed at as before. A full floor of 15 people is about 480 draw calls instead of about 1,480. Parts further than 24 m from you lose their ink outline. `?batch=off` draws every part as its own mesh, for comparing.
 - **Painting off the main thread.** Canvas textures (the desk monitors, name tags, the whiteboard, signs and screens) are recorded on the main thread and painted in a worker with an OffscreenCanvas, which loads the office's fonts itself (`client/src/world/paint/`). Without OffscreenCanvas, and for a painting a recording can't carry, the canvas is painted as before (`?paint=main` forces that). A monitor repaints only when its terminal changed or animates and you're near; a name tag's change waits while you're more than 18 m away.
 - **Less traffic.** Each tab tells the office what it shows (its floor, an open terminal, the workers list) and gets every terminal line only for those agents, the latest line of everyone for the workers list, and none in the snapshot. Agents' and floors' changes go out at most four times a second, as patches of just what changed (`server/outbox.ts`). With ten floors of fifteen busy people a tab gets about a third of the traffic it did, and the snapshot no longer grows with every log line: `server/scale.test.ts` holds both to a budget.
-- **Measuring.** The isolated demo command above is the starting point for a large company; add only `--floors 10 --agents 15` to the direct demo-server invocation when using that mode. Do not copy a naked server or package invocation: retain its dedicated `DROIDSEMBLY_HOME`, loopback host and free port. `npm run bench` boots its own temporary-home demo (default port 4398; pass another free `--port` if needed) and writes a JSON report of the lobby and three floors: frame rate, frame-time p95, main-thread CPU per frame, draw calls, triangles, JS heap, audio nodes and websocket traffic (`--gpu`, `--runs`, `--visit`, `--help`). It requires an existing build. In the office, `?stats` shows the frame rate, draw calls and triangles, and `window.__swarmStats.census()` lists what's drawn.
+- **Measuring.** The large-demo blocks above use the direct server entry point with `--demo --floors 10 --agents 15`; keep their dedicated home, loopback host and free port. `npm run bench` boots its own temporary-home demo (default port 4398; pass another free `--port` if needed) and writes a JSON report of the lobby and three floors: frame rate, frame-time p95, main-thread CPU per frame, draw calls, triangles, JS heap, audio nodes and websocket traffic (`--gpu`, `--runs`, `--visit`, `--help`). It requires an existing build. In the office, `?stats` shows the frame rate, draw calls and triangles, and `window.__swarmStats.census()` lists what's drawn.
 
 ### Diagnosing stutter
 
