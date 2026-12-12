@@ -22,7 +22,6 @@ git clone https://github.com/rosariomoscato/droidsembly.git
 cd droidsembly
 git switch dev
 npm install
-npm run dev    # or: npm run demo
 ```
 
 Set a dedicated `DROIDSEMBLY_HOME`, a free loopback `DROIDSEMBLY_PORT` for the server and, for `npm run dev`/`npm run demo`, a separate free `DROIDSEMBLY_CLIENT_PORT` for Vite before opening the office. Do not use the live-office defaults 4317/5317 or an existing office home; the [operational guide](docs/how-it-works.md#current-defaults-and-compatibility) shows a safe example. The server restarts when code in `server/` or `shared/` changes, and the client reloads itself.
@@ -38,11 +37,11 @@ npm test             # run every test once (Vitest)
 npm run test:watch   # re-run tests as you edit
 npm run typecheck
 npm run build
-npm run test:e2e     # optional browser smoke tests (Playwright): builds, boots a demo office and drives it
+# Optional e2e is described below; set its isolated home and free port first.
 ```
 
 - Tests sit next to the code they cover as `*.test.ts`, anywhere under `client/`, `server/`, `shared/` or `scripts/` (e.g. `shared/issues.test.ts`). Vitest finds them through `vitest.config.ts`; `tsc` type-checks them and the Vite build leaves them out, since nothing in the app imports them.
-- Keep them fast and offline: no network, no GitHub (`gh`), no Claude sessions and no real `~/.cubefarm`. Test pure logic directly, fake anything that would spend usage, and use a temp `SWARM_HOME` and random free ports for anything that needs a server. `npm test` already points `SWARM_HOME` at a temp folder.
+- Keep them fast and offline: no network, no GitHub (`gh`), no Claude sessions and no real `~/.cubefarm`. Test pure logic directly, fake anything that would spend usage, and use a temp `DROIDSEMBLY_HOME`/`SWARM_HOME` and random free ports for anything that needs a server. `npm test` already points `SWARM_HOME` at a temp folder.
 - e2e is not part of CI. Before a pull request, `typecheck`, `test` and `build` must pass. Don't run `test:e2e` unless an issue asks for it. If your change shows up in the office, boot your own demo office, check it in a real browser with the Playwright tools, and put screenshots in the pull request. QA then tests every pull request in a real browser in a demo office.
 - `npm run test:e2e` is an optional local tool. It runs `e2e/*.spec.ts` headless with software WebGL against a demo office on port 4399 (`E2E_PORT` changes it) with a temp `SWARM_HOME`. Playwright's web server sets only the legacy `SWARM_HOME`/`SWARM_PORT` aliases; canonical inherited `DROIDSEMBLY_HOME`/`DROIDSEMBLY_PORT` values take precedence. Before running it, clear those canonical variables or set them explicitly to the same dedicated E2E home and free `E2E_PORT` (and do not use 4317 or 5317). It uses your installed Google Chrome when there is one, otherwise (or with `E2E_BROWSER=chromium`) Playwright's Chromium. If that browser is missing it stops at once and says so: run `npx playwright install chromium` once, into the shared cache (leave `PLAYWRIGHT_BROWSERS_PATH` unset). Just built? `E2E_SKIP_BUILD=1` reuses `dist/` instead of building again. Wait on what the page shows rather than sleeping, and don't rely on pointer lock, which a headless browser may not grant.
 - One e2e spec file per feature (`e2e/coffee.spec.ts`, `toys.spec.ts`, …), sharing `e2e/helpers.ts` (the `test` that fails on console errors and failed requests, `enterOffice`, `startAt`). New e2e tests go in their feature's spec file or a new one, never appended to `smoke.spec.ts`, which keeps only the core boot and runs first (`playwright.config.ts`).
