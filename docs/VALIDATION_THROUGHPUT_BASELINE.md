@@ -77,3 +77,12 @@ The reported **45–57 failures with five simultaneous workers** versus **0–7 
 ## Sintesi italiana
 
 Sul commit `dev` indicato, entrambi gli `npm ci` online hanno superato il limite di 240 s; il secondo ha riusato gran parte dei download, ma la cache era solo parzialmente popolata. Anche la prova offline si è fermata al limite. Typecheck, test, build e smoke locali non sono stati eseguiti. Nella CI dello stesso commit quattro job hanno completato 330 file e 3.660 casi con i salti preesistenti; il job ARM64 è stato annullato senza eseguire step. I test sono la voce principale nei job eseguiti. Il piano propone test mirati e typecheck durante lo sviluppo, un solo slot esclusivo per la validazione locale completa e CI/QA indipendenti. Prima di aumentare il parallelismo, misurare installazione, fixture e capacità effettiva; nessuna modifica permanente ai controlli senza approvazione.
+
+## Subsequent evidence (separate from the baseline)
+
+- **WebSocket work, [`e946a6d`](https://github.com/rosariomoscato/droidsembly/commit/e946a6d6303102688578f3bfb97bf967cc3a104e):** a clean `npm ci` with a private cache completed in **3m59s** (335 packages). The full suite with one worker completed in **16m50s** (3,762 passed, 5 skipped). A previous run hit a notifier timeout; another did not finish by its roughly **25-minute** deadline, with **78%** average CPU utilization.
+- **[#125](https://github.com/rosariomoscato/droidsembly/issues/125) documentation, [`bcde8e6`](https://github.com/rosariomoscato/droidsembly/commit/bcde8e6b051bce49d4e06d2867715cb7705b8612):** the serial suite completed in **19m18s** (3,762 passed, 5 skipped) with existing dependencies and **68.9%** average CPU utilization. That run does not establish a clean-install result.
+
+The revisions and run conditions differ from each other and from the original baseline. The timings are not a before/after comparison, and the CPU readings do not establish the cause of the timeouts or justify raising concurrency. Keep **one exclusive slot for heavy local validation**; the backlog and validation gates above still apply.
+
+**Italiano:** l’installazione pulita WebSocket è riuscita in 3m59s; le suite seriali sono terminate in 16m50s e 19m18s, ma #125 usava dipendenze già presenti e altri run hanno raggiunto i limiti. Revisioni e condizioni diverse non consentono un confronto prima/dopo né conclusioni causali. Resta raccomandato un solo slot esclusivo per la validazione locale pesante.
