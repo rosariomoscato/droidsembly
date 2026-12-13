@@ -1,14 +1,58 @@
-# How cubefarm works
+# How Droidsembly works
 
 The details behind the office: how an issue becomes a merged pull request, who does what, and what agents are allowed to do on your machine. For getting started, see the [README](../README.md); for what an agent is, how a team grows and shrinks, and each agent's machine, see [Agents](agents.md).
+
+## Current defaults and compatibility
+
+- A new office uses **Real terminals** and proposes **OpenCode V2** for terminal workers and the local CEO, without choosing a provider model for you. Claude Code, Codex and OpenCode V2 are supported terminal providers; the CEO can use Claude Code or OpenCode, not Codex. The Agent SDK runtime is a separate, Claude-only compatibility runtime.
+- Existing offices keep their saved provider and model choices. An older state file with no provider default retains the historical Claude Code default (`claude-opus-5-5` at medium effort), so migration does not silently change running installations. Check the defaults in Settings after upgrading.
+- Local workers and the CEO run on this computer and use the provider installations and sign-ins available there. OpenCode and Codex can use local model servers. Upstash Box workers run their selected terminal CLI with Box-owned configuration and credentials; they cannot reach a model server or login on the office computer. The office and CEO remain local.
+- The public package and command are `droidsembly` (`bin/droidsembly.js`). The internal `bin/cubefarm.js` wrapper, `SWARM_*`/`CUBEFARM_*` environment names, and existing `~/.cubefarm` homes remain accepted compatibility aliases. Canonical `DROIDSEMBLY_*` names take precedence; existing homes are used in place and are never merged automatically. See [environment and home compatibility](ENV_HOME_MIGRATION.md).
+
+For a safe source checkout demo, use a dedicated home and two free loopback ports: one for the server and one for Vite. Do not use the live-office defaults 4317 or 5317, and do not reuse an existing office home.
+
+**Windows — PowerShell**
+
+```powershell
+$env:DROIDSEMBLY_HOME = Join-Path $env:TEMP 'droidsembly-docs-demo'
+$env:DROIDSEMBLY_PORT = '4419'
+$env:DROIDSEMBLY_CLIENT_PORT = '4420'
+$env:DROIDSEMBLY_HOST = '127.0.0.1'
+npm.cmd run demo
+```
+
+**macOS / Linux**
+
+```bash
+DROIDSEMBLY_HOME="$TMPDIR/droidsembly-docs-demo" DROIDSEMBLY_PORT=4419 DROIDSEMBLY_CLIENT_PORT=4420 DROIDSEMBLY_HOST=127.0.0.1 npm run demo
+```
+
+Choose other unused ports when necessary. For an installed package, apply the same dedicated `DROIDSEMBLY_HOME`, `DROIDSEMBLY_PORT` and loopback-host settings before selecting its `--demo` flag; the package has no Vite port. These examples are instructions only: they do not prove provider sign-in or real-project safety.
+
+For a large demo, first run `npm run build`, then use the direct server entry point below. The checkout launcher accepts `--demo` but does not forward `--floors` or `--agents`; those scale flags are supported by `server/index.ts`.
+
+**Windows — PowerShell**
+
+```powershell
+$env:DROIDSEMBLY_HOME = Join-Path $env:TEMP 'droidsembly-large-demo'
+$env:DROIDSEMBLY_PORT = '4429'
+$env:DROIDSEMBLY_HOST = '127.0.0.1'
+node --import tsx server/index.ts --demo --floors 10 --agents 15
+```
+
+**macOS / Linux**
+
+```bash
+DROIDSEMBLY_HOME="${TMPDIR:-/tmp}/droidsembly-large-demo" DROIDSEMBLY_PORT="4429" DROIDSEMBLY_HOST="127.0.0.1" node --import tsx server/index.ts --demo --floors 10 --agents 15
+```
 
 ## How an issue flows through the office
 
 1. **Backlog.** An issue is assigned to an agent, either by you (Kanban, terminal panel or manager's console) or automatically when **auto-assign** is on for that floor. Every agent can take any task, and auto-assign keeps them all busy while there's work that can start. Finishing beats starting: PRs waiting for QA or for fixes go before new issues.
    - An issue that says `Depends on #N` waits until #N is closed. Of the rest, the ones that hold up the longest chain of other issues go first, then the oldest. An issue labelled `swarm:skip`, `wontfix` or `question` is left alone.
    - If a session fails, its issue goes back on the board for someone else, and the agent gets new work after a two-minute cooldown. An issue that fails twice waits for you to assign it by hand.
-   - If Claude turns a session away because your usage limit is reached, the office starts no new work until the limit resets.
-   - Before that, when Claude warns that usage is getting high, the office paces itself until the window resets (an hour if Claude doesn't say): QA, fixes and CEO jobs start as usual, but new issues only start while fewer sessions than **Sessions while pacing** (manager's console → Settings, default 3) are running. Your phone gets a message when pacing starts and when it ends.
+   - If the active provider reports that a session cannot start because its usage limit is reached, the office holds work that needs that affected quota until it resets; sessions on independent quotas continue.
+   - When Claude reports that usage is getting high, the office paces new issues on that affected quota until the window resets (an hour if Claude doesn't say): QA, fixes and CEO jobs continue unless that quota reaches a hard limit. Your phone gets a message when pacing starts and when it ends. Other providers report their own usage separately; missing provider data is not treated as zero or unlimited.
    - While it paces (or pauses), a chip under the floor card says until when, and the Kanban's backlog cards show **⏸ paced**. Topped up, or was your usage reset? **Resume full speed** (manager's console → Mission control, or `E` on the usage meter in the lobby) ends pacing at once, and later warnings about the same window are ignored. A pause after Claude turned a session away can't be cleared early.
 2. **In progress.** The agent's machine fetches the repo into its own clone, and its worktree goes on the branch `swarm/issue-<n>-<agent>`, branched from the default branch. The agent's coding agent starts there with the issue text. It implements the change, runs the project's checks, pushes the branch and opens a PR with `gh pr create` that says `Closes #<n>`.
 3. **In QA.** A free agent checks the PR head out in their own worktree and tests it in a **fresh session**: QA never resumes the session that built the PR. It goes to an agent other than the author: the author carries on with other work, and the next agent to come free tests it. The author tests their own PR, still in a new session, only when nobody else on the floor can, or nobody else has come free for 15 minutes, so a one-agent floor never stalls. The tester then:
@@ -59,7 +103,7 @@ The rest of their look is seeded from their id (hair, glasses, outfit, build and
 
 The curved bank of screens behind reception in the lobby shows how the company is doing, per floor and in total: the pipeline (issues ready to start, being built, in QA, being fixed, ready to merge, needing you), PRs merged today and in the last hour with a 24-hour chart, median lead time (issue to merge) and QA wait over the last 24 hours, GitHub's checks (pass rate and median duration over 7 days), who's busy, idle or in error, and today's cost per floor. The cost is an estimate from the cost finished sessions report. Each floor's team sign carries a compact line of its own numbers. The manager's console → **Mission control** has the same numbers as a table.
 
-The bottom middle screen is Claude's usage meter: normal, pacing or paused, the limit and how full it was at the last warning, and when it resets. While the office paces itself, `E` on the meter resumes full speed (after asking).
+The bottom middle screen shows the aggregate AI usage meter: normal, pacing or paused reflects the most restrictive active provider quota (paused before pacing), with the latest warning's limit, fill and reset time. Provider-specific usage observations appear in the usage view; individual limits are not added together and a shared quota is shown only when the provider association is confirmed. Unavailable values remain unavailable. While the office paces itself, `E` on the meter resumes full speed (after asking).
 
 When a PR needs you, or an agent has been stuck on an error for more than 10 minutes, the beacon on top of the wall and on that floor's sign spins red and a calm chime plays (at most every 30 seconds, under Alerts). `E` on either opens the console at that card, with what you can do about it. The beacon stops once it's handled.
 
@@ -67,20 +111,20 @@ The server works the numbers out from what it already knows plus a rolling week 
 
 ## Models and usage
 
-- Agents default to **Claude Code with Claude Opus 5.5 (`claude-opus-5-5`) at medium effort**. In the manager's console, Settings sets the default coding agent, its model and the effort; the Team tab overrides any of them per agent. The default model belongs to the default coding agent: an agent on another one uses that agent's own default unless you name a model for them. The CEO defaults to Claude Code, but can use OpenCode 2 in Real terminals: choose its coding agent and model on the CEO tab. The Agent SDK runtime remains Claude-only.
-- Agents run on your Claude **subscription**: the server removes `ANTHROPIC_API_KEY` and all other inherited `CLAUDE_*` / `ANTHROPIC_*` variables before starting each agent, so Claude Code uses your login. Codex and OpenCode agents use whatever those CLIs are signed in with, and don't count toward Claude's usage pacing.
-- Every agent draws on the same subscription usage limits. By default every agent with work runs at once; set a **Session limit** in the manager's console to cap it. When a limit is hit, the agent's terminal shows it.
+- New terminal offices propose **OpenCode V2** with an empty model, so OpenCode selects its own configured default. Settings sets the default coding agent, its model and effort; the Team tab overrides them per agent. Claude Code uses `claude-opus-5-5` at medium effort when selected or when a legacy office retains that default. Codex and OpenCode use their own model/variant rules. The CEO defaults to OpenCode in Real terminals, can use Claude Code instead, and cannot use Codex. The Agent SDK runtime remains Claude-only.
+- Agents use the subscription or API/local model configured for their selected provider. The server removes `ANTHROPIC_API_KEY` and inherited `CLAUDE_*` / `ANTHROPIC_*` variables before starting sessions; Claude Code uses its own login, while Codex and OpenCode use their own sign-in or configured model server. Provider usage is reported independently, and does not imply a shared quota or aggregate billing.
+- By default every agent with work runs at once; set a **Session limit** in the manager's console to cap it. Usage is keyed by provider, account/access identity and any explicitly confirmed shared quota; independent limits are not added together. The aggregate meter reports the most restrictive state, while pacing and hard limits affect only work using the affected quota; missing observations are not zero, unlimited or proof of remaining quota.
 
 ## Agents' terminals
 
-By default (manager's console → Settings → **How agents run: Real terminals**) every agent is the actual coding CLI running in its own pseudo-terminal on your machine. Open a desk to watch it live; click the terminal to type into it (while it has focus, `Esc` goes to the agent, which interrupts its turn: the office then counts the agent as stopped, the way the Stop button does, and what you type next at its prompt is a follow-up). The office keeps a copy of each agent's screen and scrollback, so a terminal opened late shows everything so far, and it's saved to `<SWARM_HOME>/terminals/` so it survives a restart. The message box under the terminal types into it for you, or, when the agent isn't running, resumes their session.
+By default (manager's console → Settings → **How agents run: Real terminals**) each local agent is the actual coding CLI running in its own pseudo-terminal on this computer. Open a desk to watch it live; click the terminal to type into it (while it has focus, `Esc` goes to the agent, which interrupts its turn: the office then counts the agent as stopped, the way the Stop button does, and what you type next at its prompt is a follow-up). A Box agent's CLI runs in its Box instead. The office keeps a copy of each agent's screen and scrollback, so a terminal opened late shows everything so far, and it's saved to `<selected-home>/terminals/` so it survives a restart. The message box under the terminal types into it for you, or, when the agent isn't running, resumes their session.
 
-- **Claude Code** (the default; the office runs the copy that ships with the Agent SDK, the one `cubefarm login` signs in) reports every step to the office through HTTP hooks passed with `--settings`: each tool call (the hook also approves it, so the CLI never stops to ask), each finished turn with its final message, failures, and, through its status line, cost and usage limits for pacing. The status line under its prompt shows who the agent is and what they're on.
+- **Claude Code** reports every step to the office through HTTP hooks passed with `--settings`: each tool call (the hook also approves it, so the CLI never stops to ask), each finished turn with its final message, failures, and, through its status line, cost and usage limits when available. The status line under its prompt shows who the agent is and what they're on.
 - **Codex** and **OpenCode 2** (experimental) run if they're installed: pick one for everyone (Settings → *Default coding agent*) or per agent (Team). They get the same prompt and instructions, and tell the office when a turn ends (Codex's `notify` program, an OpenCode V2 plugin). Codex also gets the office's hooks (`-c hooks.*`, which only report its steps, and Esc as `Interrupt`), but Codex runs hooks only once you trust them: the first time, Codex asks to review them, the office carries on without them and its log says how to trust them (type `/hooks` in a Codex agent's terminal and press `t`). That holds for every later session, since the office's hook command never changes (the office's address travels in `CUBEFARM_HOOK_URL`). Until then, and for OpenCode, the office shows their task rather than each step. Their browser screenshots still reach the office: each session's Playwright server saves its snapshots and unnamed screenshots in the session's own folder (not the worktree), and the office collects new images from there, so their QA reports carry screenshots too. Codex saves every session in your own Codex, where the Codex and ChatGPT apps list it with your chats, so the office archives each agent's thread (`codex archive`) once its CLI closes and unarchives it before resuming it: they're in the apps' Archived list, not your recent chats. Neither runs sandboxed or stops for approvals (see the safety model). OpenCode uses a private server per terminal so the office's configuration does not affect your shared service. The CEO can use Claude Code or OpenCode 2; see [the CEO on OpenCode](agents.md#the-ceo-on-opencode).
 - A session is finished when the CLI's turn ends and it doesn't pick up another prompt within 3 seconds. After building or fixing, an agent's CLI then stays at its prompt for 30 minutes: type into it and the office takes it on as a follow-up, and the message box (or the office itself, e.g. to fix QA findings) continues in the same CLI. After QA, and for the CEO, the CLI closes. After that, a follow-up resumes the session in a new CLI (only the CLI that made a session can resume it).
 - The office answers the folder-trust question for its own worktrees (moving to "Yes" first where the CLI selects "No"). Anything else a CLI asks before it starts (sign in, first-run screens) waits for you in its terminal, and the agent's log says so.
 - **Agents keep working while the office restarts** (an update, a code change during development, a crash). The CLIs run in the office's *terminal keeper* (`server/ptyHost.ts`), a small process of its own that the office starts and talks to over a local socket (a named pipe on Windows, `<SWARM_HOME>/pty.sock` elsewhere, with a secret in `<SWARM_HOME>/pty.secret`). Their hooks go to the keeper too, which holds each one while the office is away, so none fails and nothing is lost. When the office is back it takes each CLI into its agent's terminal again (what it printed meanwhile, then a redraw) and follows the busy ones' sessions. The CEO's session is resumed instead, since its office tools live in the office. When the office quits for good (Ctrl+C) the CLIs stop with it, and a keeper that no office comes back to for 10 minutes stops them itself. If the keeper can't start, terminals run inside the office and stop when it restarts, as before.
-- **Agent SDK** runs Claude Code through the SDK instead, shown as a log of its steps: the office's original runtime.
+- **Agent SDK** runs Claude Code through the SDK instead, shown as a log of its steps: the office's original runtime and a Claude-only compatibility option, not the new-office terminal default. When the SDK runtime is selected, or a terminal backend is unavailable, the session uses Claude Code; a Box worker does not silently fall back to a local process and continues with its selected Box CLI path.
 
 ## Safety model
 
@@ -92,14 +136,14 @@ Agents can do anything your own coding agent in a terminal can. Run the office w
 
 ## Where things live
 
-- `~/.cubefarm/state.json`: floors, agents, settings, terminal history, mission control's last 7 days, and the ledger behind the coins, decorations, trophies and agents' careers (`SWARM_HOME` overrides the folder)
-- `~/.cubefarm/terminals/<agent>.ansi`: each agent's terminal screen and scrollback
-- `~/.cubefarm/sessions/<token>/`: a running CLI session's settings, MCP config and instructions (removed when it ends); `~/.cubefarm/bin/`: the small scripts the CLIs call back to the office with
-- `~/.cubefarm/workspaces/<owner>__<repo>/main`: a clone of each repo
-- `~/.cubefarm/machines/<machine>/`: each agent's machine: their own clone of the floor's repo (`repos/`), their worktree of it (`work/`), reused from task to task, and their temp folder (`tmp/`). Removing an agent removes their machine, saving work that's on no GitHub branch to `leftovers/` first. A desk left idle longer than **Free idle desks after** (manager's console → Settings, default 120 minutes, 0 = never) loses its `node_modules` (at any depth) and its build and test output (`dist/`, `dist-server/`, `test-results/`, `playwright-report/`, `.swarm-home/`, `.preview-tmp/`, `.playwright-mcp/`), once per idle stretch; tracked and untracked source files stay, and the next task installs again. The office checks every 15 minutes, never touches a busy desk or a running preview's, and your phone says how much it freed. A folder Windows still has locked is tried again next time.
-- `~/.cubefarm/leftovers/<owner>__<repo>/`: work saved from desks the office swept away
-- `~/.cubefarm/secrets.json`: the ElevenLabs key and the chat apps' webhooks; `~/.cubefarm/push.json`: the Web Push keys and your devices' subscriptions ([docs/pocket.md](pocket.md))
-- `~/.cubefarm/journal/<day>/`: the last week of the office's look, for the time-lapse (see below)
+- `~/.droidsembly/state.json` (or an existing `~/.cubefarm/state.json` compatibility home): floors, agents, settings, terminal history, mission control's last 7 days, and the ledger behind the coins, decorations, trophies and agents' careers (`DROIDSEMBLY_HOME` is canonical; `SWARM_HOME` remains accepted)
+- `<selected-home>/terminals/<agent>.ansi`: each agent's terminal screen and scrollback
+- `<selected-home>/sessions/<token>/`: a running CLI session's settings, MCP config and instructions (removed when it ends); `<selected-home>/bin/`: the small scripts the CLIs call back to the office with
+- `<selected-home>/workspaces/<owner>__<repo>/main`: a clone of each repo
+- `<selected-home>/machines/<machine>/`: each agent's machine: their own clone of the floor's repo (`repos/`), their worktree of it (`work/`), reused from task to task, and their temp folder (`tmp/`). Removing an agent removes their machine, saving work that's on no GitHub branch to `leftovers/` first. A desk left idle longer than **Free idle desks after** (manager's console → Settings, default 120 minutes, 0 = never) loses its `node_modules` (at any depth) and its build and test output (`dist/`, `dist-server/`, `test-results/`, `playwright-report/`, `.swarm-home/`, `.preview-tmp/`, `.playwright-mcp/`), once per idle stretch; tracked and untracked source files stay, and the next task installs again. The office checks every 15 minutes, never touches a busy desk or a running preview's, and your phone says how much it freed. A folder Windows still has locked is tried again next time.
+- `<selected-home>/leftovers/<owner>__<repo>/`: work saved from desks the office swept away
+- `<selected-home>/secrets.json`: the ElevenLabs key and the chat apps' webhooks; `<selected-home>/push.json`: the Web Push keys and your devices' subscriptions ([docs/pocket.md](pocket.md))
+- `<selected-home>/journal/<day>/`: the last week of the office's look, for the time-lapse (see below)
 
 Every 30 minutes (and when a floor starts, or someone is let go) the office sweeps each floor: it removes machines and desks nobody uses any more and the finished `swarm/issue-*` and `qa/pr-*` branches nobody has checked out or has an open PR for, in the floor's checkout and in every machine's clone. A desk with uncommitted changes to tracked files or unpushed commits is saved as a `.patch` in `leftovers/` first, and a folder that a program still has open is left for the next sweep. Your own branches and worktrees outside `desks/` are never touched.
 
@@ -123,7 +167,7 @@ The office keeps a journal of how it looked, so you can come back and watch the 
 - **Watching**: the manager's console → **📼 Time-lapse** (or the time-lapse screen on the lobby's south wall, by the hoop) lists the recorded days with their merges (🎉), PRs that needed you (🔴) and new issues (🆕). **Catch up** replays your latest time away: the browser remembers when you were last active, and a gap of 10 minutes or more counts. Pick 30×, 120× or 600× (an hour in 2 minutes, 30 seconds or 6 seconds).
 - **While it plays**, the office draws the recorded moment instead of the live one: people sit, stand and go on their errands, stickies move on the whiteboard, merges bang the gong (a little quieter) with confetti, and the sky, the wall clocks, mission control's screens and the day's rituals follow the replayed time. A red frame and a **▶ REPLAY · 14:32** badge say so; the bar at the bottom pauses, changes speed and jumps anywhere on the timeline. Live actions (assigning, messaging, merging, terminals, the PR theatre) are off; notifications still arrive. `Esc` frees the mouse, and `Esc` again goes straight back to the live office. The time-lapse is part of the 3D office: pocket mode doesn't have it.
 - **What's recorded** is what changes the office's look, taken from the events the browser gets: everyone's status, task, issue or PR and the name of the tool in hand; QA records; PRs opened, merged or closed; issues filed and closed; CEO and phone messages (text only); usage pacing; mission control's numbers. Never terminal output, screenshots, settings, errors or preview environment variables, and anything that looks like a key or token, or matches the ElevenLabs key or a secret-looking environment variable, is written as `[redacted]`.
-- **On disk**: `~/.cubefarm/journal/<day>/<start>.ndjson` (the demo uses `demo-journal/`): newline-delimited JSON, a new file every 10 minutes that starts with a keyframe of the whole office, so a jump reads from the nearest one. Changes wait in memory and are written every 30 seconds through a temp file and a rename; an agent's or a floor's update is stored as just what changed. Days older than a week are deleted, and the oldest files once the journal passes 200 MB: when the office starts and every 15 minutes.
+- **On disk**: `<selected-home>/journal/<day>/<start>.ndjson` (the demo uses `demo-journal/`): newline-delimited JSON, a new file every 10 minutes that starts with a keyframe of the whole office, so a jump reads from the nearest one. Changes wait in memory and are written every 30 seconds through a temp file and a rename; an agent's or a floor's update is stored as just what changed. Days older than a week are deleted, and the oldest files once the journal passes 200 MB: when the office starts and every 15 minutes. If both `~/.droidsembly` and `~/.cubefarm` exist, startup refuses to guess; set `DROIDSEMBLY_HOME` explicitly and no data is merged.
 - **API** (read-only): `GET /api/journal/days` lists the days with their span, size and marks; `GET /api/journal/events?from=<ms>&to=<ms>[&seek=1]` returns the lines between two times (at most 24 hours apart), from the nearest keyframe with `seek=1`. A bad range is a 400, a range before anything was recorded a 404. A demo office that has no earlier day writes a made-up working day as yesterday when it starts, and `POST /api/journal/sample` (the console's 🧪 button) writes it again.
 
 ## A big office
@@ -134,7 +178,7 @@ The office is made to stay smooth with many floors and full teams: ten floors of
 - **Instanced batches.** A floor's repeated parts (desks, chairs, props and everyone's body parts) are drawn as one instanced mesh per shape (`client/src/world/batch.ts`), each instance in its own colour, with ink outlines and shadows. Every part keeps an invisible stand-in where it always was, so it moves, hides and is aimed at as before. A full floor of 15 people is about 480 draw calls instead of about 1,480. Parts further than 24 m from you lose their ink outline. `?batch=off` draws every part as its own mesh, for comparing.
 - **Painting off the main thread.** Canvas textures (the desk monitors, name tags, the whiteboard, signs and screens) are recorded on the main thread and painted in a worker with an OffscreenCanvas, which loads the office's fonts itself (`client/src/world/paint/`). Without OffscreenCanvas, and for a painting a recording can't carry, the canvas is painted as before (`?paint=main` forces that). A monitor repaints only when its terminal changed or animates and you're near; a name tag's change waits while you're more than 18 m away.
 - **Less traffic.** Each tab tells the office what it shows (its floor, an open terminal, the workers list) and gets every terminal line only for those agents, the latest line of everyone for the workers list, and none in the snapshot. Agents' and floors' changes go out at most four times a second, as patches of just what changed (`server/outbox.ts`). With ten floors of fifteen busy people a tab gets about a third of the traffic it did, and the snapshot no longer grows with every log line: `server/scale.test.ts` holds both to a budget.
-- **Measuring.** `node --import tsx server/index.ts --demo --floors 10 --agents 15` (or `npx cubefarm --demo --floors 10 --agents 15`) is a big company: 15 agents a floor, backlogs that refill, no usage pacing. `npm run bench` boots it headless and writes a JSON report of the lobby and three floors: frame rate, frame-time p95, main-thread CPU per frame, draw calls, triangles, JS heap, audio nodes and websocket traffic (`--gpu` for the real GPU, `--runs`, `--visit`, `--help`). In the office, `?stats` shows the frame rate, draw calls and triangles, and `window.__swarmStats.census()` lists what's drawn.
+- **Measuring.** The large-demo blocks above use the direct server entry point with `--demo --floors 10 --agents 15`; keep their dedicated home, loopback host and free port. `npm run bench` boots its own temporary-home demo (default port 4398; pass another free `--port` if needed) and writes a JSON report of the lobby and three floors: frame rate, frame-time p95, main-thread CPU per frame, draw calls, triangles, JS heap, audio nodes and websocket traffic (`--gpu`, `--runs`, `--visit`, `--help`). It requires an existing build. In the office, `?stats` shows the frame rate, draw calls and triangles, and `window.__swarmStats.census()` lists what's drawn.
 
 ### Diagnosing stutter
 
@@ -175,7 +219,7 @@ Every floor can run its app so you can open and use it from the office. The serv
 **Configuring it** (`PATCH /api/repos/:repo` with `previewCommand` and `previewEnv`, or the CEO's `set_floor_profile` tool with `preview_command` / `preview_env`):
 
 - `previewCommand`: a shell command run from the worktree root (`cmd.exe` on Windows). `null` or `""` means the default: `npm run dev`, else `npm run start`, else `npm run preview`. Plain `vite` scripts get `-- --port {port} --strictPort` appended, since Vite ignores `PORT`. No command and no `package.json` means `unconfigured`.
-- `previewEnv`: extra environment variables (string values). `ANTHROPIC_*` / `CLAUDE_*` names are refused. Any number of variables, up to 16,000 characters in all, each counted as `KEY=value` plus 2 (`shared/previewEnv.ts`): the env joins the office's in the app's process environment, which Windows caps at 32,767 characters.
+- `previewEnv`: extra environment variables (string values). `ANTHROPIC_*` / `CLAUDE_*` names are refused. Any number of variables, up to 16,000 characters in all, each counted as `KEY=value` plus 2 (`shared/previewEnv.ts`): the env joins the office's in the app's process environment, which Windows caps at 32,767 characters. Set canonical `DROIDSEMBLY_*` names for a Droidsembly preview; setting only legacy `SWARM_*` aliases is insufficient when a canonical value is inherited, because canonical names take precedence.
 - Placeholders, replaced in the command and in env values: `{port}` is the floor's preview port; `{tmp}` is a scratch folder inside the preview worktree (`.preview-tmp`, kept out of git status).
 - `PORT={port}` is always set. The app gets the office's environment minus `ANTHROPIC_*`, `CLAUDE_*` and the office's own `SWARM_*` variables.
 
@@ -183,7 +227,7 @@ Example, this repo previewing itself (a demo office on the floor's port, with it
 
 ```json
 { "previewCommand": "npm run build && node --import tsx server/index.ts --demo",
-  "previewEnv": { "SWARM_PORT": "{port}", "SWARM_HOME": "{tmp}" } }
+  "previewEnv": { "DROIDSEMBLY_PORT": "{port}", "DROIDSEMBLY_HOST": "127.0.0.1", "DROIDSEMBLY_HOME": "{tmp}" } }
 ```
 
 In `--demo` mode no git or npm runs: starting a preview serves a small placeholder page ("<floor> app · <ref>", with a click counter) on the floor's port.
@@ -203,7 +247,7 @@ Any open PR can run beside the floor's main preview, so you can try it before it
 
 ## Updating the office
 
-Run from a clone of this repo, the office has a parent process, the launcher `scripts/office.mjs`. `npm start` runs the built office under it (`bin/cubefarm.js`: the usual checks, then `dist-server/` serving `dist/`); `npm run dev` and `npm run demo` add `--dev`: the server from source plus Vite (on `SWARM_CLIENT_PORT`, default 5317), with the server restarted when code in `server/` or `shared/` changes. It starts the server with an IPC channel and `SWARM_LAUNCHER=1`.
+Run from a clone of this repo, the office has a parent process, the launcher `scripts/office.mjs`. `npm start` runs the built office under it (`bin/droidsembly.js`, with `bin/cubefarm.js` retained as a compatibility wrapper); `npm run dev` and `npm run demo` add `--dev`: the server from source plus Vite (on `SWARM_CLIENT_PORT`, default 5317), with the server restarted when code in `server/` or `shared/` changes. It starts the server with an IPC channel and `SWARM_LAUNCHER=1`.
 
 When the office has finished its work and asks for an update (`{ type: 'office:update', from }`), or when you type `u` + Enter in the launcher's terminal, the launcher:
 
@@ -216,4 +260,4 @@ When the office has finished its work and asks for an update (`{ type: 'office:u
 
 If a step fails, the launcher goes back with `git reset --keep <from>`, which never touches local changes. It reinstalls the old dependencies if npm install ran, rebuilds if a build ran, starts the old version and writes `ok: false` with the error. A refused update (another branch, local changes) also writes `ok: false`.
 
-Ctrl+C (or SIGTERM) stops the server, then Vite, and leaves no processes behind; press it twice to quit at once. The launcher is only for a checkout: `npx cubefarm` and a bare `node --import tsx server/index.ts` have none, so there the office only reports that an update is ready.
+Ctrl+C (or SIGTERM) stops the server, then Vite, and leaves no processes behind; press it twice to quit at once. The launcher is only for a checkout: the public `npx droidsembly` CLI and a bare `node --import tsx server/index.ts` have none, so there the office only reports that an update is ready. `npx cubefarm` refers to the original upstream package, not this fork.

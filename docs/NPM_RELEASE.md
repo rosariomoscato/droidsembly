@@ -188,6 +188,17 @@ Su macOS/Linux usare `npm` e la sintassi della shell per le variabili. La suite 
 
 Lo smoke installa il tarball effettivo in una cartella temporanea, controlla versione/help tramite il comando installato, verifica licenze e avvia solo la demo. `CI=1` disabilita il controllo degli aggiornamenti. Non usa l'ufficio reale né richieste AI. / The smoke installs the actual tarball in a temporary folder, checks the installed command's version/help and license files, and starts only a demo. `CI=1` disables update checks. It does not use the real office or make AI requests.
 
+### Riavvio opzionale / Opt-in restart check
+
+```sh
+node scripts/smoke-package.mjs --restart
+node scripts/smoke-package.mjs --restart "path/to/retained-droidsembly.tgz"
+```
+
+**EN:** After building, use `--restart` to also check persistence across a graceful stop and restart of the same installed package, with the same temporary demo home and an automatically selected loopback port. It waits for the unapproved guided app interview to be saved, then verifies repository and agent identities, draft revision and messages, and zero issues or workers on the new floor. The ordinary CI smoke remains a single boot. On failure, the printed fixture directory retains the isolated state, phase diagnostics and boot logs.
+
+**IT:** Dopo la build, usare `--restart` per verificare anche la persistenza dopo un arresto ordinato e il riavvio dello stesso pacchetto installato, con la stessa home demo temporanea e una porta loopback selezionata automaticamente. Il controllo attende il salvataggio dell'intervista guidata non approvata, poi verifica le identità dei repository e degli agenti, la revisione e i messaggi della bozza e l'assenza di issue e worker sul nuovo piano. Lo smoke ordinario della CI resta a un solo avvio. In caso di errore, la directory temporanea indicata conserva lo stato isolato, la diagnostica delle fasi e i log di avvio.
+
 ## Bootstrap e configurazione OIDC / Bootstrap and OIDC configuration
 
 **IT:** Bootstrap e primo publish OIDC sono completati: beta.2 ha validato il trusted publisher con successo nella Release sopra collegata. Le istruzioni di configurazione e i riferimenti alla prima validazione qui sotto sono storici, utili per future riconfigurazioni; non richiedono di configurare nuovamente il publisher o ripubblicare una versione esistente.
