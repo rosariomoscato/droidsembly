@@ -1,6 +1,6 @@
 {
   "name": "droidsembly",
-  "version": "0.5.0-beta.2",
+  "version": "0.5.0-beta.3",
   "description": "Droidsembly: a visual 3D office and mobile dashboard for coordinating AI coding agents on your GitHub projects.",
   "keywords": [
     "claude-code",
@@ -62,7 +62,7 @@
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "express": "^5.2.1",
-    "ws": "^8.22.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
