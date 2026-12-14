@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { scanClientSources, type SourceScanObservation } from './clientSourcePolicy.ts';
+import { scanClientSources, summarizeSourceScan, type SourceScanObservation } from './clientSourcePolicy.ts';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -35,6 +36,11 @@ describe('client source-policy scan coverage', () => {
     expect(traced.violations).toEqual([path.join('nested', 'check.js')]);
     expect(observations.map((event) => event.phase)).toEqual(['enumeration', 'selection', 'file', 'file']);
     expect(observations.filter((event) => event.phase === 'file').map((event) => event.file)).toEqual(plain.files);
+    expect(summarizeSourceScan(observations)).toMatchObject({
+      completedFiles: 2,
+      complete: true,
+      completedFilesSha256: createHash('sha256').update(JSON.stringify(plain.files)).digest('hex'),
+    });
     for (const event of observations) expect(event.ms).toBeGreaterThanOrEqual(0);
     expect(JSON.stringify(observations)).not.toContain('safe marker content');
     expect(JSON.stringify(observations)).not.toContain('push.json');
@@ -99,6 +105,38 @@ describe('client source-policy scan coverage', () => {
     expect(result.files).toHaveLength(19);
     expect(result.violations).toEqual(['f18.ts']);
     expect(read).toHaveBeenCalledTimes(19);
+  });
+
+  it('retains partial timing evidence before a yield and stops reads after cancellation', async () => {
+    const root = fixture();
+    for (let i = 0; i < 19; i++) write(root, `f${String(i).padStart(2, '0')}.ts`, 'safe');
+    const read = vi.spyOn(fs, 'readFileSync');
+    const observations: SourceScanObservation[] = [];
+    const controller = new AbortController();
+    const pending = scanClientSources(root, event => observations.push(event), controller.signal);
+    const partial = summarizeSourceScan(observations);
+    expect(partial).toMatchObject({ selection: { entries: 19 }, completedFiles: 8, complete: false });
+    expect(partial.slowestFiles).toHaveLength(8);
+    expect(read).toHaveBeenCalledTimes(8);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(read).toHaveBeenCalledTimes(8);
+    expect(summarizeSourceScan(observations)).toEqual(partial);
+  });
+
+  it('accounts for batch scheduling separately from read and policy-check time', async () => {
+    const root = fixture();
+    for (let i = 0; i < 19; i++) write(root, `f${i}.ts`, 'safe');
+    const observations: SourceScanObservation[] = [];
+    const result = await scanClientSources(root, event => observations.push(event));
+    const yields = observations.filter(event => event.phase === 'yield');
+    expect(yields).toHaveLength(2);
+    expect(summarizeSourceScan(observations)).toMatchObject({
+      complete: true,
+      completedFiles: result.files.length,
+      totalYieldMs: yields.reduce((sum, event) => sum + event.ms, 0),
+    });
   });
 
   it('leaves no reads or observer callbacks running after a read failure', async () => {
