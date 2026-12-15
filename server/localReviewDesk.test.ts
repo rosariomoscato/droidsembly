@@ -105,7 +105,7 @@ it('refuses a worktree belonging to a different clone', { timeout: 25_000 }, asy
   expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
 });
 
-it('does not overwrite a file created while populating a new worktree', { timeout: 25_000 }, async () => {
+it('preserves a file raced into the first checkout and retries once it is moved aside', { timeout: 25_000 }, async () => {
   const f = fixture('new');
   const file = path.join(f.cwd, 'app.txt');
   const git = exec.git;
@@ -116,4 +116,8 @@ it('does not overwrite a file created while populating a new worktree', { timeou
   await expect(f.prep()).rejects.toThrow();
   raced.mockRestore();
   expect(await fs.readFile(file, 'utf8')).toBe('user file before first checkout');
+  await fs.rename(file, path.join(source.root, 'saved-user-file'));
+  expect(await f.prep('swarm/profile-retry')).toEqual({ cwd: f.cwd, commit: source.commit });
+  expect(await fs.readFile(file, 'utf8')).toBe('original');
+  expect(await fs.readFile(path.join(source.root, 'saved-user-file'), 'utf8')).toBe('user file before first checkout');
 });
