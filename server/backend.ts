@@ -5,7 +5,7 @@ import { startSession, type SessionCallbacks, type SessionHandle, type SessionOp
 import { detachBoxClis, hooksReady, officeProcesses, reconnectBoxClis, reconnectClis, releaseClis, startBoxSignIn, startCliSession, startOpenCodeAuth, terminalsAvailable, type BoxSignIn, type KeptBoxCli, type ReconnectedCli } from './cliRunner.ts';
 import { upstashBoxes, type BoxApi } from './box.ts';
 import { run } from './exec.ts';
-import { localMachines, type MachineProvider } from './machines.ts';
+import { localMachines, type LocalMachineProvider } from './machines.ts';
 import { detectClis } from './clis.ts';
 import { openCodeModels } from './opencodeModels.ts';
 import { openCodeConnections } from './opencodeConnections.ts';
@@ -63,7 +63,7 @@ export interface Backend {
   createProject(root: string, name: string, opts: { visibility: 'private' | 'public'; owner?: string; description?: string }): Promise<{ fullName: string; path: string }>;
   mainDir(fullName: string): string;
   /** Agents' machines (server/machines.ts): each agent's own clone, worktree and temp folder. */
-  machines: MachineProvider;
+  machines: LocalMachineProvider;
   /** A floor desk: the preview's worktrees, and agents' desks from before machines. */
   deskDir(fullName: string, agentSlug: string): string;
   /** The desk folder is there: a session started in a missing one dies at once (Windows exit 267). */

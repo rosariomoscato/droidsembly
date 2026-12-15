@@ -15,12 +15,17 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
-async function office(profile: 'review' | 'vercel' = 'review', cli: 'claude' | 'codex' | 'opencode' = 'opencode') {
+async function connectedOffice() {
   const backend = createDemoBackend();
   const swarm = new Swarm(backend);
   const connecting = swarm.connectRepo('demo-co/pixel-todo', { onboardCeo: false, autoAssign: false, autoMerge: false });
   await vi.advanceTimersByTimeAsync(2000);
   const repo = await connecting;
+  return { backend, swarm, repo };
+}
+
+async function office(profile: 'review' | 'vercel' = 'review', cli: 'claude' | 'codex' | 'opencode' = 'opencode') {
+  const { backend, swarm, repo } = await connectedOffice();
   await swarm.setCloudKey('demo-key');
   const worker = swarm.hireAgent(repo.id, { name: 'Profile worker', host: 'box', profile, cli, strict: true });
   await vi.advanceTimersByTimeAsync(10_000);
@@ -33,6 +38,84 @@ async function office(profile: 'review' | 'vercel' = 'review', cli: 'claude' | '
   expect(agent().needsSignIn).toBe(false);
   return { backend, swarm, repo, worker, agent };
 }
+
+describe('manual local review', () => {
+  it('keeps Generic as default and reuses the profile terminal and persisted report', async () => {
+    const { backend, swarm, repo } = await connectedOffice();
+    const worker = swarm.hireAgent(repo.id, { host: 'local', cli: 'codex' });
+    expect(worker.profile).toBe('generic');
+    expect(() => swarm.updateAgent(worker.id, { profile: 'vercel' })).toThrow('requires an Upstash Box');
+    swarm.updateAgent(worker.id, { profile: 'review' });
+    const sessions = vi.spyOn(backend, 'startSession');
+    const verify = vi.spyOn(backend.machines, 'verifyReviewDesk');
+    const install = vi.spyOn(backend, 'installDeps');
+    const ordinaryDesk = vi.spyOn(backend.machines, 'prepareDesk');
+    const cloudDesk = vi.spyOn(swarm['boxMachines'], 'prepareProfileDesk');
+    const persistedAgent = swarm['agent'](worker.id);
+    expect(swarm['available'](swarm['repo'](repo.id))).not.toContain(persistedAgent);
+    await expect(swarm.assign(worker.id, 1)).rejects.toThrow('reserved');
+    await expect(swarm.sendToQa(repo.id, 1, worker.id)).rejects.toThrow('reserved');
+    expect(() => swarm.analyze(worker.id, 'Read this')).toThrow('selected profile');
+    swarm.startProfile(worker.id, { instructions: 'Review the synthetic app' });
+    expect(() => swarm.updateAgent(worker.id, { profile: 'generic' })).toThrow('Clear the desk');
+    await vi.advanceTimersByTimeAsync(10_000);
+    const report = swarm.profileReport(worker.id)!;
+    expect(report).toMatchObject({ profile: 'review', phase: 'complete', commit: 'a'.repeat(40), approval: null });
+    expect(report.report).toContain('Demo application review');
+    expect(sessions).toHaveBeenCalledTimes(1);
+    expect(sessions.mock.calls[0][0]).toMatchObject({ task: 'profile', keepAlive: false, cli: 'codex', additionalDirectories: [] });
+    expect(sessions.mock.calls[0][0].systemAppend).toContain(`Local work profile v1 for ${repo.fullName}, commit ${report.commit}`);
+    expect(verify).toHaveBeenCalledWith(persistedAgent.machine, repo.fullName, persistedAgent.branch, report.commit);
+    expect(ordinaryDesk).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+    expect(cloudDesk).not.toHaveBeenCalled();
+    expect(() => swarm.approveProfile(worker.id, { id: report.id })).toThrow('requires an Upstash Box');
+    await swarm['writeState']();
+    const restored = new Swarm(backend);
+    const startup = restored.init();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await startup;
+    expect(restored.snapshot().agents.find(a => a.id === worker.id)).toMatchObject({ host: 'local', profile: 'review' });
+    expect(restored.profileReport(worker.id)).toEqual(report);
+    expect(sessions).toHaveBeenCalledTimes(1);
+    await restored.shutdown();
+  });
+
+  it('blocks replacement or host changes while cancelled prep settles and refuses a changed checkout', async () => {
+    const { backend, swarm, repo } = await connectedOffice();
+    const worker = swarm.hireAgent(repo.id, { host: 'local', profile: 'review' });
+    const sessions = vi.spyOn(backend, 'startSession');
+    let finishPrep!: (desk: { cwd: string; commit: string }) => void;
+    const pending = new Promise<{ cwd: string; commit: string }>(resolve => { finishPrep = resolve; });
+    const prepare = vi.spyOn(backend.machines, 'prepareReviewDesk').mockImplementationOnce(() => pending);
+    const request = { instructions: 'Review the app' };
+    swarm.startProfile(worker.id, request);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    swarm.stopAgent(worker.id);
+    swarm.resetAgent(worker.id);
+    expect(() => swarm.startProfile(worker.id, request)).toThrow('cleanup');
+    expect(() => swarm.updateAgent(worker.id, { host: 'box' })).toThrow('cleanup');
+    finishPrep({ cwd: '/demo/desk', commit: 'b'.repeat(40) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(swarm.profileReport(worker.id)).toMatchObject({ phase: 'stopped', commit: '' });
+    vi.spyOn(backend.machines, 'verifyReviewDesk').mockRejectedValueOnce(new Error('Checkout changed'));
+    swarm.startProfile(worker.id, request);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(swarm.profileReport(worker.id)).toMatchObject({ phase: 'error', report: 'Checkout changed' });
+    expect(sessions).not.toHaveBeenCalled();
+  });
+
+  it('keeps Review on an idle move from Box and refuses moving Vercel', async () => {
+    const { swarm, worker, agent } = await office();
+    swarm.updateAgent(worker.id, { profile: 'vercel' });
+    expect(() => swarm.updateAgent(worker.id, { host: 'local' })).toThrow('Switch to Generic');
+    expect(() => swarm.updateAgent(worker.id, { host: 'local', profile: 'generic' })).toThrow('separately');
+    swarm.updateAgent(worker.id, { profile: 'review' });
+    swarm.updateAgent(worker.id, { host: 'local' });
+    expect(agent()).toMatchObject({ host: 'local', profile: 'review', task: null });
+  });
+});
 
 describe('manual cloud profiles', () => {
   it.each(['claude', 'codex', 'opencode'] as const)('runs a review using %s, without dependency installs or the issue/PR workflow', async cli => {

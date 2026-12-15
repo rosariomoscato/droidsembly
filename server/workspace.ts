@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HOME_DIR, WORKSPACE_ROOT } from './config.ts';
 import { type CommandError, gh, git, run } from './exec.ts';
-import { resumeDesk } from './resumeDesk.ts';
+import { assertDeskCheckout, resumeDesk } from './resumeDesk.ts';
 
 // Layout on disk:
 //   <your projects folder>/<repo>                    the floor's main checkout: your own folder, only fetched and fast-forwarded (syncMain)
@@ -865,10 +865,22 @@ const machineLock = (machine: string, fullName: string) => `machine:${machine}:$
  * The machine's own clone, made the first time from the same origin as the floor's checkout, borrowing that
  * checkout's objects so it's quick but sharing nothing afterwards.
  */
-async function ensureMachineClone(machine: string, fullName: string): Promise<string> {
+async function ensureMachineClone(machine: string, fullName: string, preserve = false): Promise<string> {
   const clone = machineClone(machine, fullName);
-  if (await exists(path.join(clone, '.git'))) return clone;
-  await removeDir(clone).catch(() => undefined); // a clone that died half-way
+  if (preserve) {
+    const stat = await lstatIfPresent(clone);
+    if (stat) {
+      if (!stat.isDirectory() || !(await lstatIfPresent(path.join(clone, '.git')))?.isDirectory()) {
+        throw new Error('The machine clone folder is not the expected clone; its files were left untouched.');
+      }
+      const origin = (cwd: string) => git(['remote', 'get-url', 'origin'], { cwd });
+      if (await origin(clone) !== await origin(mainDir(fullName))) throw new Error('The machine clone points to another origin; its files were left untouched.');
+      return clone;
+    }
+  } else {
+    if (await exists(path.join(clone, '.git'))) return clone;
+    await removeDir(clone).catch(() => undefined); // a clone that died half-way
+  }
   await fs.mkdir(path.dirname(clone), { recursive: true });
   const main = mainDir(fullName);
   const origin = (await exists(path.join(main, '.git'))) ? await git(['remote', 'get-url', 'origin'], { cwd: main }).catch(() => '') : '';
@@ -881,6 +893,68 @@ async function ensureMachineClone(machine: string, fullName: string): Promise<st
 /** Set an agent's worktree up for a task on its machine: its clone is made the first time, then as prepareDesk. */
 export function prepareMachineDesk(machine: string, fullName: string, base: DeskBase, branch: string, note?: (text: string) => void): Promise<string> {
   return withRepoLock(machineLock(machine, fullName), async () => setUpWorktree(await ensureMachineClone(machine, fullName), machineDesk(machine, fullName), fullName, base, branch, note));
+}
+
+function lstatIfPresent(dir: string) {
+  return fs.lstat(dir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
+  });
+}
+
+async function cleanReviewDesk(clone: string, cwd: string) {
+  if (!(await lstatIfPresent(cwd))?.isDirectory() || !(await lstatIfPresent(path.join(cwd, '.git')))?.isFile()) {
+    throw new Error('The local review desk is missing or is not a worktree; its files were left untouched.');
+  }
+  const gitDir = await assertDeskCheckout(clone, cwd);
+  const entries = await fs.readdir(gitDir);
+  if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START'].some(marker => entries.includes(marker))) {
+    throw new Error('Finish the Git operation at this desk before starting a review.');
+  }
+  const lines = (await git(['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], { cwd })).split(/\r?\n/);
+  if (lines.some(line => !line.startsWith('# '))) {
+    throw new Error('The local review desk has changes; its files were left untouched.');
+  }
+  return {
+    commit: lines.find(line => line.startsWith('# branch.oid '))?.slice('# branch.oid '.length),
+    branch: lines.find(line => line.startsWith('# branch.head '))?.slice('# branch.head '.length),
+  };
+}
+
+async function checkReviewDesk(clone: string, cwd: string, branch: string, commit: string) {
+  const state = await cleanReviewDesk(clone, cwd);
+  if (state.branch !== branch || state.commit !== commit) throw new Error('The local review checkout changed; no review started.');
+}
+
+/** Fetch the exact remote branch and prepare without resetting the desk, even if Git refuses the checkout. */
+export function prepareMachineReviewDesk(machine: string, fullName: string, branch: string, stillPreparing: () => boolean = () => true): Promise<{ cwd: string; commit: string }> {
+  return withRepoLock(machineLock(machine, fullName), async () => {
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+    const clone = await ensureMachineClone(machine, fullName, true);
+    const cwd = machineDesk(machine, fullName);
+    await git(['fetch', '--no-tags', '--no-recurse-submodules', 'origin', 'HEAD'], { cwd: clone, timeoutMs: 180_000 });
+    const commit = await git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], { cwd: clone });
+    const checkout = ['-c', `core.hooksPath=${path.join(clone, '.git', 'HEAD', 'no-hooks')}`, '-c', 'submodule.recurse=false'];
+    if (await lstatIfPresent(cwd)) {
+      await cleanReviewDesk(clone, cwd);
+      if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+      // Git checks again for conflicting edits and ignored files as it switches the tree.
+      await git([...checkout, 'checkout', '--no-overwrite-ignore', '-b', branch, commit], { cwd });
+    } else {
+      await fs.mkdir(path.dirname(cwd), { recursive: true });
+      if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+      // Register first; populate the empty index without overwriting files that appeared in the meantime.
+      await git([...checkout, 'worktree', 'add', '--no-checkout', '-b', branch, cwd, commit], { cwd: clone });
+      await git([...checkout, 'read-tree', '-m', '-u', commit], { cwd });
+    }
+    await checkReviewDesk(clone, cwd, branch, commit);
+    return { cwd, commit };
+  });
+}
+
+export function verifyMachineReviewDesk(machine: string, fullName: string, branch: string, commit: string): Promise<void> {
+  return withRepoLock(machineLock(machine, fullName), () =>
+    checkReviewDesk(machineClone(machine, fullName), machineDesk(machine, fullName), branch, commit));
 }
 
 /** trimDesk for an agent's worktree on its machine. */

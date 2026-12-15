@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { T, useT } from '../i18n';
 import { api } from '../api';
 import { WorkerProfileSelect } from './WorkerProfileSelect';
+import { supportsWorkerProfile } from '../../../shared/workerProfiles';
 import { OpenCodeModelPicker, OpenCodeVariantSelect } from './OpenCodeModelPicker';
 import { floorPrCounts, isBusy, pendingRequests, unreadMessages, useStore, type PhoneTab } from '../store';
 import { CEO_ID, type AgentCli, type CliView, type EffortLevel, type HireRequestView, type MachineHost, type PhoneMessage, type SwarmSettings } from '../../../shared/types';
@@ -82,9 +83,10 @@ export function HireSetupFields({ value, onChange, disabled, repo }: { value: Hi
   const clis = useStore((s) => s.clis);
   const id = useId();
   const cloudKey = useStore((s) => s.cloud.keySet);
-  const sdk = settings.runtime !== 'terminal' && (value.host || settings.cloud.machineKind) !== 'box';
+  const host = value.host || settings.cloud.machineKind;
+  const cloud = host === 'box';
+  const sdk = settings.runtime !== 'terminal' && !cloud;
   const cli = hireCli(value.cli, settings);
-  const cloud = (value.host || settings.cloud.machineKind) === 'box';
   const set = (patch: Partial<HireSetup>) => onChange({ ...value, ...patch });
   return (
     <div className="hire-setup">
@@ -144,7 +146,10 @@ export function HireSetupFields({ value, onChange, disabled, repo }: { value: Hi
       {(cloudKey || value.host === 'box') && (
         <label className="field" htmlFor={`${id}-host`}>
           <span><T>Works on</T></span>
-          <select id={`${id}-host`} value={value.host} disabled={disabled} onChange={(e) => set({ host: e.target.value as MachineHost | '', profile: 'generic' })}>
+          <select id={`${id}-host`} value={value.host} disabled={disabled} onChange={(e) => {
+            const nextHost = e.target.value as MachineHost | '';
+            set({ host: nextHost, profile: supportsWorkerProfile(nextHost || settings.cloud.machineKind, value.profile) ? value.profile : 'generic' });
+          }}>
             <option value="">{settings.cloud.machineKind === 'box' ? '☁️ Upstash Box' : t('🖥️ This computer')} {t('(default)')}</option>
             <option value="local">{t('🖥️ This computer')}</option>
             <option value="box">
@@ -153,7 +158,7 @@ export function HireSetupFields({ value, onChange, disabled, repo }: { value: Hi
           </select>
         </label>
       )}
-      {cloud && <WorkerProfileSelect value={value.profile} disabled={disabled} onChange={profile => set({ profile })} />}
+      <WorkerProfileSelect host={host} value={value.profile} disabled={disabled} onChange={profile => set({ profile })} />
     </div>
   );
 }

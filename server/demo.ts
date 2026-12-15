@@ -874,6 +874,13 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
         deskRepo.set(dir, fullName);
         return dir;
       },
+      prepareReviewDesk: async (machine, fullName) => {
+        await new Promise((r) => setTimeout(r, 900));
+        const cwd = `/demo/machines/${machine}/work/${fullName}`;
+        deskRepo.set(cwd, fullName);
+        return { cwd, commit: 'a'.repeat(40) };
+      },
+      verifyReviewDesk: async () => undefined,
       env: () => ({}),
       release: async () => undefined,
       trimDesk: (_machine, _fullName, stillIdle) => fakeTrim(stillIdle),

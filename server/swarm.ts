@@ -7,7 +7,7 @@ import { QuotaGate, type QuotaWindow } from './quotaGate.ts';
 import { openCodeModelRef } from '../shared/opencodeModels.ts';
 import { connectionArgs, type OpenCodeConnections } from '../shared/opencodeConnections.ts';
 import { analysisPrompt } from './analysisPrompt.ts';
-import { genericWorker, isWorkerProfile, type ProfileReport, type WorkerProfile } from '../shared/workerProfiles.ts';
+import { genericWorker, isWorkerProfile, supportsWorkerProfile, type ProfileReport, type WorkerProfile } from '../shared/workerProfiles.ts';
 import { deploymentPlan, PROFILE_REPORT_MAX, PROFILE_VERSION, profileApproval, profilePrompt, profileRequest, profileSystem } from './workerProfiles.ts';
 import { communicationInstructions, languageOf } from '../shared/i18n.ts';
 import type { WebSocket } from 'ws';
@@ -2474,8 +2474,8 @@ export class Swarm {
     if (plannedHost && opts.host && opts.host !== plannedHost) throw new HttpError(409, 'Host incompatible with the approved project environments.');
     const host = this.hostFor(plannedHost ?? opts.host, cli || this.state.settings.defaultCli, !!plannedHost || !!opts.strict);
     if (opts.profile !== undefined && !isWorkerProfile(opts.profile)) throw new HttpError(400, 'Choose a valid worker profile.');
-    const profile = opts.profile ?? 'generic';
-    if (profile !== 'generic' && host !== 'box') throw new HttpError(400, 'Application review and Vercel deployment profiles require an Upstash Box.');
+    const profile = (opts.profile ?? 'generic') as WorkerProfile;
+    if (!supportsWorkerProfile(host, profile)) throw new HttpError(400, 'Vercel deployment profiles require an Upstash Box.');
     // A cloud agent's CLI is the one the office installs in their Box, not this computer's.
     const localCli = cli || this.state.settings.defaultCli;
     if (host === 'local' && (cli || localCli === 'opencode') && !this.cliReady(localCli)) throw new HttpError(400, `${cliLabel(localCli)} isn't installed on this computer.`);
@@ -2497,7 +2497,7 @@ export class Swarm {
       cli,
       machine: machineName(id),
       ...(host === 'box' ? { host } : {}),
-      ...(profile !== 'generic' ? { profile: profile as WorkerProfile } : {}),
+      ...(profile !== 'generic' ? { profile } : {}),
       status: 'idle',
       issueNumber: null,
       issueTitle: null,
@@ -2577,10 +2577,12 @@ export class Swarm {
    * saved to leftovers); sessions can't move between machines, so their next one starts fresh.
    */
   private moveAgent(a: PersistedAgent, to: MachineHost) {
-    if (to !== 'box' && !genericWorker(a)) throw new HttpError(409, 'Switch to Generic worker before moving this worker to the computer.');
+    if (!supportsWorkerProfile(to, a.profile)) throw new HttpError(409, 'Switch to Generic worker before moving this worker to the computer.');
     if (!compatibleHost(this.repo(a.repoId).appStarter, to)) throw new HttpError(409, 'Host incompatible with the approved project environments.');
     if ((a.host ?? 'local') === to) return;
     if (a.task || BUSY.includes(a.status)) throw new HttpError(409, `${a.name} is on a task: move them once it's done.`);
+    const rt = this.agentRt.get(a.id);
+    if (rt?.session || rt?.pendingBoxStart || this.issuePreparations.has(a.id) || this.finishingAgents.has(a.id) || this.dropping.has(a.id)) throw new HttpError(409, 'Wait for the current work and cleanup to finish before moving this worker.');
     const host = this.hostFor(to, a.cli || this.state.settings.defaultCli, true, a);
     const from = a.host ?? 'local';
     this.agentRt.get(a.id)?.terminal?.releaseIdle?.(); // a CLI still waiting at its prompt stays where it was
@@ -2915,7 +2917,7 @@ export class Swarm {
       if (a.role === 'ceo') throw new HttpError(400, 'Worker profiles are not available for the CEO.');
       if (a.task || BUSY.includes(a.status) || this.agentRt.get(id)?.session || this.agentRt.get(id)?.pendingBoxStart || this.finishingAgents.has(id) || this.issuePreparations.has(id)) throw new HttpError(409, 'Clear the desk and wait for work to finish before changing its profile.');
       if (patch.host !== undefined) throw new HttpError(400, 'Change the host and profile separately.');
-      if (patch.profile !== 'generic' && a.host !== 'box') throw new HttpError(400, 'This profile requires an Upstash Box.');
+      if (!supportsWorkerProfile(a.host, patch.profile)) throw new HttpError(400, 'This profile requires an Upstash Box.');
     }
     if (a.task === 'profile' && (patch.cli !== undefined || patch.model !== undefined || patch.effort !== undefined || patch.host !== undefined)) throw new HttpError(409, 'Clear the profile task before changing its execution settings; deployment plans must be prepared again.');
     if (patch.host !== undefined && a.role !== 'ceo' && (patch.host === 'box' || patch.host === 'local')) this.moveAgent(a, patch.host);
@@ -3079,10 +3081,11 @@ export class Swarm {
   private profileWorker(id: string) {
     const a = this.agent(id);
     const rt = this.agentRt.get(id);
-    if (a.role === 'ceo' || a.host !== 'box' || genericWorker(a)) throw new HttpError(409, 'Choose a cloud review or Vercel profile first.');
+    if (a.role === 'ceo' || genericWorker(a) || !supportsWorkerProfile(a.host, a.profile)) throw new HttpError(409, 'Choose a supported work profile first.');
     if (BUSY.includes(a.status) || rt?.session || rt?.pendingBoxStart || this.finishingAgents.has(id) || this.issuePreparations.has(id) || this.dropping.has(id)) throw new HttpError(409, 'Wait for the current work and cleanup to finish.');
     if (a.task && a.task !== 'profile') throw new HttpError(409, 'Clear the existing task first.');
     const repo = this.repo(a.repoId);
+    if (!compatibleHost(repo.appStarter, a.host ?? 'local')) throw new HttpError(409, 'Host incompatible with the approved project environments.');
     this.requirePlanReady(repo, a);
     if (this.repoRt.get(repo.id)?.cloneStatus !== 'ready') throw new HttpError(409, 'Wait until the repository checkout is ready.');
     this.ensureUsage(a, 'issue');
@@ -3102,19 +3105,27 @@ export class Swarm {
     };
     a.profileRun = run;
     const branch = `swarm/profile-${run.id}`;
-    this.beginTask(a, { task: 'profile', issueNumber: null, issueTitle: a.profile === 'review' ? 'Application review' : 'Vercel preflight', branch, prNumber: null, prUrl: null, sessionId: null, sessionCli: null }, 'Manual cloud profile task', 'Preparing an isolated worktree without running project scripts…');
+    this.beginTask(a, { task: 'profile', issueNumber: null, issueTitle: a.profile === 'review' ? 'Application review' : 'Vercel preflight', branch, prNumber: null, prUrl: null, sessionId: null, sessionCli: null }, a.host === 'box' ? 'Manual cloud profile task' : 'Manual local profile task', 'Preparing an isolated worktree without running project scripts…');
     this.issuePreparations.add(id);
+    const stillPreparing = () => !this.stopping && a.status === 'preparing' && a.profileRun === run && this.state.agents.includes(a);
     void (async () => {
       await this.agentRt.get(id)?.terminal?.releaseIdle?.();
       await this.releaseDesk(a, repo);
-      if (a.status !== 'preparing' || a.profileRun !== run || !this.state.agents.includes(a)) return;
+      if (!stillPreparing()) return;
       const machine = this.machineOf(a);
-      const cwd = await this.boxMachines.prepareProfileDesk(machine, repo.fullName, repo.defaultBranch, branch);
-      if (a.status !== 'preparing' || a.profileRun !== run || !this.state.agents.includes(a)) return;
-      const state = await this.boxMachines.profileState(machine, repo.fullName);
-      if (!state.clean || state.branch !== branch) throw new Error('Profile worktree is not clean or is on another branch. Files were not reset.');
-      run.commit = state.commit;
-      if (a.status === 'preparing' && a.profileRun === run && this.state.agents.includes(a)) await this.startAgentSession(a, repo, cwd, profilePrompt(run), profileSystem(run, repo.fullName) + '\n' + communicationInstructions(this.state.settings.language));
+      let prepared: { cwd: string; commit: string };
+      if (a.host === 'box') {
+        const cwd = await this.boxMachines.prepareProfileDesk(machine, repo.fullName, repo.defaultBranch, branch);
+        if (!stillPreparing()) return;
+        const state = await this.boxMachines.profileState(machine, repo.fullName);
+        if (!state.clean || state.branch !== branch) throw new Error('Profile worktree is not clean or is on another branch. Files were not reset.');
+        prepared = { cwd, commit: state.commit };
+      } else {
+        prepared = await this.backend.machines.prepareReviewDesk(machine, repo.fullName, branch, stillPreparing);
+      }
+      if (!stillPreparing()) return;
+      run.commit = prepared.commit;
+      await this.startAgentSession(a, repo, prepared.cwd, profilePrompt(run), profileSystem(run, repo.fullName, a.host ?? 'local') + '\n' + communicationInstructions(this.state.settings.language));
     })().catch(err => this.profileSetupFailed(a, run, err)).finally(() => {
       this.issuePreparations.delete(id);
       if (this.state.agents.includes(a)) { this.emitAgent(a); this.save(); }
@@ -3124,6 +3135,7 @@ export class Swarm {
 
   /** Consent is bound to the exact completed plan; repeated/stale approval cannot launch a second deployment. */
   approveProfile(id: string, raw: unknown) {
+    if (!supportsWorkerProfile(this.agent(id).host, 'vercel')) throw new HttpError(409, 'Vercel deployment requires an Upstash Box.');
     const { a, repo } = this.profileWorker(id);
     const b = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
     const run = a.profileRun;
@@ -3353,7 +3365,7 @@ export class Swarm {
         request: { instructions: '<manager task>', baseline: '', url: '', target: 'preview' }, report: '', plan: '<separately approved deployment plan>',
       };
       return { kind: 'agent', parts: sample.profile === 'review'
-        ? [{ label: 'Application review', text: profileSystem(sample, repo.fullName) }]
+        ? [{ label: 'Application review', text: profileSystem(sample, repo.fullName, a.host ?? 'local') }]
         : [{ label: 'Vercel preflight', text: profileSystem({ ...sample, phase: 'preflight' }, repo.fullName) },
           { label: 'After deployment approval', text: profileSystem({ ...sample, phase: 'deploy' }, repo.fullName) }] };
     }
@@ -3604,6 +3616,21 @@ export class Swarm {
         });
       return;
     }
+    const run = a.task === 'profile' && !mode ? a.profileRun : undefined;
+    if (run) {
+      return this.backend.machines.verifyReviewDesk(this.machineOf(a), repo.fullName, a.branch!, run.commit)
+        .then(() => {
+          if (!this.currentSessionStart(a, attempt)) return;
+          if (run.execution !== this.profileExecution(a)) throw new Error('Coding agent settings changed; start a new review.');
+          this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, undefined, [], attempt);
+        })
+        .catch((err) => {
+          if (!this.currentSessionStart(a, attempt)) return;
+          this.profileSetupFailed(a, run, err);
+          this.emitAgent(a);
+          this.save();
+        });
+    }
     this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, undefined, undefined, attempt);
   }
 
@@ -3636,6 +3663,12 @@ export class Swarm {
         this.save();
         return;
       }
+      if (a.task === 'profile' && a.profileRun) {
+        this.profileSetupFailed(a, a.profileRun, new Error('The review worktree is missing; start a new review.'));
+        this.emitAgent(a);
+        this.save();
+        return;
+      }
       const machine = a.machine;
       // An agent who moved to their machine meanwhile can't resume a session from their old desk (machineOf).
       void this.restoreDesk(a, repo).then((dir) => {
@@ -3645,7 +3678,16 @@ export class Swarm {
     }
     const how = this.sessionRuntime(a, resumeSessionId);
     if (!mode && !this.quotaGate().allows(this.gateKey(a, this.resourceFor(a, how.cli ?? 'claude')), 'ceo', Date.now(), 0, 1)) {
-      this.quotaWaiting.set(a.id, () => this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, box, linked, attempt));
+      this.quotaWaiting.set(a.id, () => {
+        if (a.host !== 'box' && a.task === 'profile' && this.currentSessionStart(a, attempt)) {
+          a.status = 'preparing';
+          this.emitAgent(a);
+          this.save();
+          void this.startAgentSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode);
+          return;
+        }
+        this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, box, linked, attempt);
+      });
       a.status = 'stopped';
       a.lastError = 'Waiting for AI quota reset';
       this.emitAgent(a);

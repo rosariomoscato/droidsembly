@@ -24,11 +24,23 @@ describe('worker profile UI', () => {
   });
   it.each(['en', 'it'] as const)('offers three profiles with Generic selected by default in %s', value => {
     language.value = value;
-    const html = renderToStaticMarkup(<WorkerProfileSelect onChange={() => undefined} />);
+    const html = renderToStaticMarkup(<WorkerProfileSelect host="box" onChange={() => undefined} />);
     expect(html.match(/<option/g)).toHaveLength(3);
     expect(html).toContain('<option value="generic" selected="">');
     expect(html).toContain(value === 'it' ? 'Review applicazione' : 'Application review');
     expect(html).toContain(value === 'it' ? 'Deploy Vercel' : 'Vercel deployment');
+  });
+
+  it.each(['en', 'it'] as const)('offers a local review but no deployment in %s', value => {
+    language.value = value;
+    const selector = renderToStaticMarkup(<WorkerProfileSelect host="local" value="review" onChange={() => undefined} />);
+    expect(selector.match(/<option/g)).toHaveLength(2);
+    expect(selector).toContain('<option value="review" selected="">');
+    const agent = { id: 'worker', host: 'local', profile: 'review', status: 'idle' } as AgentView;
+    const panel = renderToStaticMarkup(<WorkerProfileTask agent={agent} />);
+    expect(panel).toContain(value === 'it' ? 'Avvia incarico del profilo' : 'Start profile task');
+    expect(panel).not.toContain('value="production"');
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('requires an explicit request, defaults deployment to preview and never starts work on render', () => {

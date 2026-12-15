@@ -1,35 +1,36 @@
-# Cloud worker profiles
+# Worker profiles
 
-Cloud workers have a **Work profile**, independent of Claude Code, Codex or
+Team members have a **Work profile**, independent of Claude Code, Codex or
 OpenCode and the selected model:
 
 - **Generic worker** (default, also for existing offices): the ordinary issue,
   QA and fix workflow.
-- **Application review**: a manually started application-level review, separate
-  from PR QA.
-- **Vercel deployment**: a manually started preflight, followed by approval of
+- **Application review** (This computer or Upstash Box): a manually started
+  application-level review, separate from PR QA and from read-only analysis.
+- **Vercel deployment** (Upstash Box only): a manually started preflight, followed by approval of
   its exact deployment plan.
 
-These are changeable work configurations, not permanent agent roles. All workers
-use the same Box preparation and their own coding-agent login. Droidsembly does
+These are changeable work configurations, not permanent agent roles. Workers use
+the machine's existing coding-agent setup. Droidsembly does
 not create, clone or restore custom Upstash snapshots for these profiles.
 
 ## Choose a profile
 
-In the manager's **Team → + Agent**, choose **Works on → Upstash Box**, then
+In the manager's **Team → + Agent**, choose **Works on**, then
 **Work profile**. Hiring approvals offer the same choice. Generic remains the
 default. Creating a worker provisions its machine as usual, **not** a review or
 deployment.
 
-An existing cloud worker's **Setup** has the same selector. Finish or stop their
+An existing worker's **Setup** has the same selector. Finish or stop their
 work, wait for cleanup, then **Clear desk** before changing profile. This keeps
-the same Box and its logins, but clears the old task/report and conversation.
-Switch back to Generic before moving the worker to the local computer.
+the same machine and its logins, but clears the old task/report and conversation.
+An idle Review worker can keep their profile when moving to this computer.
+Switch Vercel workers back to Generic before moving them to the local computer.
 
 Review and Deploy workers do not take automatic issues, PR QA or fixes; direct
 issue/QA assignment is refused too. Select Generic to return them to that pool.
-They still count towards floor seats, team size and the account's Box limit.
-Profiles are currently available only on Upstash Boxes; the CEO remains local.
+They still count towards floor seats and team size, and towards the account's
+Box limit if hosted there. Worker profiles do not apply to the CEO.
 
 ## Start a manual task
 
@@ -41,7 +42,8 @@ Open the worker's terminal and use its profile panel:
    Without a baseline, drift is explicitly unverified. URLs may not include
    credentials, query strings or fragments. **Never paste secrets here.**
 3. For Vercel, choose Preview (default) or Production.
-4. Confirm **Start profile task**. This wakes the Box and can consume AI quota.
+4. Confirm **Start profile task**. Review runs on the chosen host and can consume
+   AI quota. For Box workers, this also wakes the Box.
 
 The office prepares a fresh task branch from the **current remote default
 branch**, records its actual Git SHA and checks that the worktree is clean.
@@ -49,8 +51,9 @@ Preparation does not install dependencies or run project scripts. Existing dirty
 foreign or conflicting worktrees are refused, not reset/cleaned/deleted; ignored
 files are not deliberately removed. This is not an arbitrary branch/PR selector.
 
-Profiles respect existing capacity, provider-quota, cloud-pause and coding-agent
-authentication gates. They need their Box's own login just like generic workers.
+Profiles respect existing capacity and provider-quota gates. Local Review uses
+the agent's isolated desk and the configured local runtime. Box workers also
+respect cloud pause and need their Box's own login, just like generic workers.
 
 ## Application review
 
@@ -66,7 +69,8 @@ The versioned prompt asks for four lenses:
 Each finding should include severity, evidence, impact and recommended
 follow-up. The workflow is read-only by instruction: no source changes, project
 scripts, dependency installation, automatic fixes, issue/PR publication or
-invasive tests against production. Browser checks use existing reachable URLs.
+exploit development, attack reproduction, invasive scans or offensive workflows.
+Browser checks use ordinary navigation of the supplied application URL.
 Checks requiring a build, login, special test data or other access may therefore
 remain blocked/not attempted; the report must say so.
 

@@ -2,6 +2,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { git } from './exec.ts';
 
+/** An existing desk must be rooted at its expected path and belong to this clone. */
+export async function assertDeskCheckout(main: string, desk: string) {
+  const [root, common, gitDir] = (await git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir'], { cwd: desk })).split(/\r?\n/);
+  const expected = await git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: main });
+  if (await fs.realpath(root) !== await fs.realpath(desk) || await fs.realpath(common) !== await fs.realpath(expected)) {
+    throw new Error('The existing desk belongs to another checkout; its files were left untouched.');
+  }
+  return gitDir;
+}
+
 /** Explicit recovery only. Never reset, clean, rebuild or move an existing desk.
  * Refuse an unexpected checkout rather than guessing where its work belongs.
  */
@@ -13,11 +23,7 @@ export async function resumeDesk(main: string, desk: string, branch: string, def
     throw error;
   });
   if (entries.includes('.git')) {
-    const real = async (p: string) => fs.realpath(p);
-    const root = await g(desk, ['rev-parse', '--show-toplevel']);
-    const common = await g(desk, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-    const expected = await g(main, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-    if (await real(root) !== await real(desk) || await real(common) !== await real(expected)) throw new Error('The existing desk belongs to another checkout; its files were left untouched.');
+    await assertDeskCheckout(main, desk);
     const current = await g(desk, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '');
     if (current !== branch) throw new Error('The existing desk is not on the interrupted branch; its files were left untouched.');
     return desk;

@@ -35,10 +35,17 @@ export interface MachineProvider {
 export const machineName = (agentId: string) => agentId.replace(/[^a-z0-9]/gi, '').slice(0, 8).toLowerCase() || 'agent';
 
 /** Machines as folders on this computer. `keep`: the office's own processes, which releasing a machine never stops. */
-export function localMachines(keep: () => OfficeProcesses): MachineProvider {
+export interface LocalMachineProvider extends MachineProvider {
+  prepareReviewDesk(machine: string, fullName: string, branch: string, stillPreparing: () => boolean): Promise<{ cwd: string; commit: string }>;
+  verifyReviewDesk(machine: string, fullName: string, branch: string, commit: string): Promise<void>;
+}
+
+export function localMachines(keep: () => OfficeProcesses): LocalMachineProvider {
   return {
     deskDir: (machine, fullName) => workspace.machineDesk(machine, fullName),
     prepareDesk: (machine, fullName, base, branch, note) => workspace.prepareMachineDesk(machine, fullName, base, branch, note),
+    prepareReviewDesk: workspace.prepareMachineReviewDesk,
+    verifyReviewDesk: workspace.verifyMachineReviewDesk,
     env: (machine) => {
       const tmp = workspace.machineTmp(machine);
       fs.mkdirSync(tmp, { recursive: true });

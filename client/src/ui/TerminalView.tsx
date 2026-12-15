@@ -18,7 +18,7 @@ import { closeOverlay, Panel } from './Panel';
 import { loadScreenshot } from '../screenshot';
 import { toolVerb } from '../world/draw';
 import { followAgent } from '../world/camera/rig';
-import { genericWorker } from '../../../shared/workerProfiles';
+import { genericWorker, supportsWorkerProfile } from '../../../shared/workerProfiles';
 import { WorkerProfileTask } from './WorkerProfileTask';
 
 const STATUS_LABEL: Record<string, string> = {
@@ -111,9 +111,10 @@ export function TerminalView({ agentId }: { agentId: string }) {
     }
   };
   const working = isBusy(agent);
+  const generic = genericWorker(agent);
   const cli = workerCli(agent, settings);
   const issueUrl = agent.issueNumber ? `https://github.com/${repo.fullName}/issues/${agent.issueNumber}` : null;
-  const canMessage = genericWorker(agent) && agent.task !== 'profile' && (working || (agent.task === 'analysis' && agent.status !== 'idle') || (agent.task !== 'qa' && !!agent.branch && agent.status !== 'idle'));
+  const canMessage = generic && agent.task !== 'profile' && (working || (agent.task === 'analysis' && agent.status !== 'idle') || (agent.task !== 'qa' && !!agent.branch && agent.status !== 'idle'));
   const qaRec = agent.prNumber ? qaRecords[`${repo.id}#${agent.prNumber}`] : undefined;
   const signIn = signInFor(agent, settings);
   const send = (t: string) => {
@@ -232,7 +233,7 @@ export function TerminalView({ agentId }: { agentId: string }) {
       <TerminalDetails collapsed={!!reply}>
       <div className={`term-split ${agent.hasScreenshot ? 'term-split-2' : ''}`}>
         {agent.terminal ? (
-          <LiveTerminal agentId={agent.id} idleHint={!genericWorker(agent) || agent.task === 'profile' ? t('Use the profile task controls below; messages do not resume this workflow.') : undefined} />
+          <LiveTerminal agentId={agent.id} idleHint={!generic || agent.task === 'profile' ? t('Use the profile task controls below; messages do not resume this workflow.') : undefined} />
         ) : (
           <div
             className="term"
@@ -261,7 +262,7 @@ export function TerminalView({ agentId }: { agentId: string }) {
       </div>
       </TerminalDetails>
 
-      <form
+      {generic && <form
         className="term-input"
         onSubmit={(e) => {
           e.preventDefault();
@@ -287,10 +288,10 @@ export function TerminalView({ agentId }: { agentId: string }) {
         <button className="btn" disabled={busy || !canMessage || !text.trim()}>
           <T>Send</T>
         </button>
-      </form>
+      </form>}
 
-      {agent.host === 'box' && !genericWorker(agent) && <WorkerProfileTask key={`${agent.id}:${agent.profile}`} agent={agent} />}
-      {!working && agent.role !== 'ceo' && agent.host !== 'box' && <details className="card">
+      {agent.role !== 'ceo' && !generic && supportsWorkerProfile(agent.host, agent.profile) && <WorkerProfileTask key={`${agent.id}:${agent.profile}`} agent={agent} />}
+      {!working && generic && agent.role !== 'ceo' && agent.host !== 'box' && <details className="card">
         <summary><T>🔎 Start read-only analysis</T></summary>
         <p className="muted small"><T>Reads the repository checkout without an issue, dependency installation or PR workflow. No automatic follow-up or new assignment until Clear desk. These are agent instructions, not a filesystem sandbox.</T></p>
         <form onSubmit={(e) => { e.preventDefault(); if (analysis.trim()) void run(async () => { await api.analyze(agent.id, analysis); setAnalysis(''); }); }}>
@@ -304,39 +305,41 @@ export function TerminalView({ agentId }: { agentId: string }) {
           <button className="btn btn-bad" disabled={busy} onClick={() => run(() => api.stop(agent.id))}>
             <T>■ Stop</T>
           </button>
-        ) : (
+         ) : (
           <>
-             <select value={pick} disabled={!genericWorker(agent)} onChange={(e) => setPick(e.target.value)} aria-label={t('Work to give them')}>
-              <option value="">{t(choices.length ? 'Pick an issue to build or a PR to test…' : 'Nothing to pick up')}</option>
-              {(['issue', 'qa'] as const).map((kind) => {
-                const group = choices.filter((c) => c.kind === kind);
-                return (
-                  group.length > 0 && (
-                    <optgroup key={kind} label={t(kind === 'qa' ? 'Pull requests to test' : 'Issues to build')}>
-                      {group.map((c) => (
-                        <option key={c.key} value={c.key}>
-                          {kind === 'qa' ? 'PR ' : ''}#{c.number} {c.title}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )
-                );
-              })}
-            </select>
-            <button
-              className="btn btn-good"
-              disabled={busy || !chosen || !genericWorker(agent)}
-              onClick={() =>
-                chosen &&
-                run(async () => {
-                  if (chosen.kind === 'qa') await api.sendToQa(repo.id, chosen.number, agent.id);
-                  else await api.assign(agent.id, chosen.number);
-                  setPick('');
-                })
-              }
-            >
-              {chosen?.kind === 'qa' ? `🔍 Test PR #${chosen.number}` : '▶ Start issue'}
-            </button>
+            {generic && <>
+              <select value={pick} onChange={(e) => setPick(e.target.value)} aria-label={t('Work to give them')}>
+                <option value="">{t(choices.length ? 'Pick an issue to build or a PR to test…' : 'Nothing to pick up')}</option>
+                {(['issue', 'qa'] as const).map((kind) => {
+                  const group = choices.filter((c) => c.kind === kind);
+                  return (
+                    group.length > 0 && (
+                      <optgroup key={kind} label={t(kind === 'qa' ? 'Pull requests to test' : 'Issues to build')}>
+                        {group.map((c) => (
+                          <option key={c.key} value={c.key}>
+                            {kind === 'qa' ? 'PR ' : ''}#{c.number} {c.title}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )
+                  );
+                })}
+              </select>
+              <button
+                className="btn btn-good"
+                disabled={busy || !chosen}
+                onClick={() =>
+                  chosen &&
+                  run(async () => {
+                    if (chosen.kind === 'qa') await api.sendToQa(repo.id, chosen.number, agent.id);
+                    else await api.assign(agent.id, chosen.number);
+                    setPick('');
+                  })
+                }
+              >
+                {chosen?.kind === 'qa' ? `🔍 Test PR #${chosen.number}` : '▶ Start issue'}
+              </button>
+            </>}
             {agent.status !== 'idle' && (
               <button className="btn" disabled={busy} onClick={() => run(() => api.reset(agent.id))}>
                 <T>↺ Clear desk</T>
