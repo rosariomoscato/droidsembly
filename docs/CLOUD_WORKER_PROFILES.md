@@ -41,7 +41,9 @@ before creating any new Boxes while a Review Box is retained.
 Switch Vercel workers back to Generic before moving them to the local computer.
 
 Review and Deploy workers do not take automatic issues, PR QA or fixes; direct
-issue/QA assignment is refused too. Select Generic to return them to that pool.
+issue/QA assignment is refused too. A worker with a preserved Review desk
+cannot start Generic issues or PR work on that desk even after switching
+profiles. Use a separate Generic worker to keep the Review desk intact.
 They still count towards floor seats and team size, and towards the account's
 Box limit if hosted there. Worker profiles do not apply to the CEO.
 

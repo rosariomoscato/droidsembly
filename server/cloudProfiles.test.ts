@@ -200,6 +200,69 @@ describe('manual local review', () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
+  it.each(['staged files', 'empty desk with stale registration', 'missing desk with stale registration'])(
+    'keeps Generic preparation off a preserved Review clone with %s', async fixture => {
+      const { backend, swarm, repo } = await connectedOffice();
+      const worker = swarm.hireAgent(repo.id, { host: 'local', profile: 'review' });
+      const machine = swarm['agent'](worker.id).machine!;
+      const other = swarm['state'].agents.find(a => a.repoId === repo.id && a.id !== worker.id)!;
+      await fs.mkdir(home, { recursive: true });
+      const dir = await fs.mkdtemp(path.join(home, 'review-guard-'));
+      const desk = path.join(dir, 'desk');
+      const registration = path.join(dir, 'clone', '.git', 'worktrees', 'review', 'gitdir');
+      let active = swarm;
+      try {
+        if (fixture !== 'missing desk with stale registration') await fs.mkdir(desk);
+        if (fixture === 'staged files') {
+          await git(['init', '-q'], { cwd: desk });
+          await fs.writeFile(path.join(desk, 'tracked.txt'), 'staged');
+          await git(['add', 'tracked.txt'], { cwd: desk });
+          await fs.writeFile(path.join(desk, 'tracked.txt'), 'unstaged');
+          await fs.writeFile(path.join(desk, 'new.txt'), 'untracked');
+        } else {
+          await fs.mkdir(path.dirname(registration), { recursive: true });
+          await fs.writeFile(registration, `${path.join(desk, '.git')}\n`);
+          const expired = new Date('2000-01-01');
+          await fs.utimes(registration, expired, expired);
+        }
+
+        const prepare = vi.spyOn(backend.machines, 'prepareDesk');
+        const sweep = vi.spyOn(backend.machines, 'sweep');
+        swarm.updateAgent(worker.id, { profile: 'generic' });
+        if (fixture !== 'staged files') {
+          await shutdownWithFakeClock(swarm);
+          active = new Swarm(backend);
+          const startup = active.init();
+          await vi.advanceTimersByTimeAsync(10_000);
+          await startup;
+        }
+        const issue = active.snapshot().repos.find(r => r.id === repo.id)!.issues[0];
+        await expect(active.assign(worker.id, issue.number)).rejects.toThrow('Use a separate Generic worker');
+        await expect(active.sendToQa(repo.id, 1, worker.id)).rejects.toThrow('Use a separate Generic worker');
+        active.updateRepo(repo.id, { autoAssign: true });
+        await vi.advanceTimersByTimeAsync(5000);
+        await active['sweepFloor'](repo.id);
+        expect(prepare.mock.calls.some(([target]) => target === other.machine)).toBe(true);
+        expect(prepare.mock.calls.some(([target]) => target === machine)).toBe(false);
+        expect(sweep.mock.calls.some(([target]) => target === other.machine)).toBe(true);
+        expect(sweep.mock.calls.some(([target]) => target === machine)).toBe(false);
+        expect(active.snapshot().agents.find(a => a.id === worker.id)).toMatchObject({ task: null, profile: 'generic', keepsLocalReviewDesk: true });
+        if (fixture === 'staged files') {
+          expect(await git(['show', ':tracked.txt'], { cwd: desk })).toBe('staged');
+          expect(await fs.readFile(path.join(desk, 'tracked.txt'), 'utf8')).toBe('unstaged');
+          expect(await fs.readFile(path.join(desk, 'new.txt'), 'utf8')).toBe('untracked');
+        } else {
+          expect(await fs.readFile(registration, 'utf8')).toBe(`${path.join(desk, '.git')}\n`);
+          if (fixture === 'empty desk with stale registration') expect(await fs.readdir(desk)).toEqual([]);
+          else await expect(fs.stat(desk)).rejects.toHaveProperty('code', 'ENOENT');
+        }
+      } finally {
+        await shutdownWithFakeClock(active);
+        await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+      }
+    },
+  );
+
   it.each(['inventory', 'auth check'])('refuses to pause while a wake-capable OpenCode %s is already in flight', async operation => {
     const { swarm, worker, agent } = await office();
     const api = swarm.cloud.boxApi()!;
@@ -337,6 +400,7 @@ describe('manual local review', () => {
       vi.spyOn(api, 'resume').mockRejectedValueOnce(new Error('synthetic resume failure'));
       await swarm.updateAgent(worker.id, { host: 'box' });
       await vi.advanceTimersByTimeAsync(0);
+      expect(swarm.snapshot().agents.find(a => a.id === worker.id)).toMatchObject({ host: 'box', cloud: 'error' });
       await swarm['sweepMachines']();
       expect(await readFiles()).toEqual(['indexed contents', 'indexed contents', 'untracked contents']);
       expect(remove).not.toHaveBeenCalledWith(machine);
@@ -476,7 +540,7 @@ describe('manual cloud profiles', () => {
     expect(swarm['state'].agents.find(a => a.id === worker.id)!.machine).toBe(machine);
     swarm.updateAgent(worker.id, { profile: 'generic' });
     expect(agent()).toMatchObject({ profile: 'generic', profileRun: null });
-    expect(swarm['available'](swarm['repo'](repo.id)).some(a => a.id === worker.id)).toBe(true);
+    expect(swarm['available'](swarm['repo'](repo.id)).some(a => a.id === worker.id)).toBe(false);
   });
 
   it('does not deploy before approval and refuses stale or repeated approvals', async () => {

@@ -194,7 +194,12 @@ export class BoxMachines implements MachineProvider {
       }
       if (info.status === 'paused') {
         note?.('Waking their cloud machine…');
-        await api.resume(id);
+        try {
+          await api.resume(id);
+        } catch (err) {
+          if (retained) this.setState(machine, 'error');
+          throw err;
+        }
       }
       this.setState(machine, 'ready');
       return id;
@@ -309,9 +314,9 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
     return null; // a Box keeps its node_modules: its disk is its own, and trimming would wake it
   }
 
-  async sweep(machine: string, fullName: string, keep: string[]): Promise<number> {
+  async sweep(machine: string, fullName: string, keep: string[], stillAllowed: () => boolean = () => true): Promise<number> {
     const id = await this.running(machine);
-    if (!id) return 0;
+    if (!id || !stillAllowed()) return 0;
     const r = await this.api().run(id, sweepScript(fullName, keep), { timeoutMs: 60_000 });
     return r.output.split('\n').filter((l) => l.startsWith('SWEPT ')).length;
   }

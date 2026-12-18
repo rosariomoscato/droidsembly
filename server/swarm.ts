@@ -358,6 +358,7 @@ const slugify = (s: string) =>
     .slice(0, 40) || 'agent';
 
 const BUSY: AgentStatus[] = ['preparing', 'working'];
+const PRESERVED_REVIEW_DESK = 'This worker has a preserved Review desk. Use a separate Generic worker for issues and PRs.';
 const FREE: AgentStatus[] = ['idle', 'done'];
 // An agent whose session failed sits out this long before taking new work, so a broken setup can't burn through the queue.
 const ERROR_COOLDOWN_MS = 2 * 60_000;
@@ -974,6 +975,7 @@ export class Swarm {
           rt.closedPulls.set(pr.number, { number: pr.number, state: pr.state, headRefName: pr.headRefName, closesIssues: pr.closesIssues, at: Date.now() });
           this.holdIssues(repo, rt.closedPulls.get(pr.number)!);
         }
+        const protectedTask = a.task !== 'analysis' && a.task !== 'profile' && this.preservesReviewDesk(a);
         plan.set(
           a,
           reconcileStep({
@@ -982,7 +984,7 @@ export class Swarm {
             task: a.task,
             work: workState(issue, pr?.state ?? null),
             // A cloud agent's desk is in their Box: taken to be there (Upstash may be unreachable, and looking wakes it).
-            deskExists: a.host === 'box' || this.backend.deskExists(this.deskOf(a, repo)),
+            deskExists: !protectedTask && (a.host === 'box' || this.backend.deskExists(this.deskOf(a, repo))),
             cliAlive: alive(a),
             resumable: resumesAfterRestart(a, a.status === 'preparing', this.backend.demo),
           }),
@@ -1034,7 +1036,8 @@ export class Swarm {
       }
       const fix = a.task === 'fix' ? this.state.qa.find((q) => q.devAgentId === a.id && q.status === 'fixing') : undefined;
       if (requeue.has(a) || !resumesAfterRestart(a, preparing.has(a), this.backend.demo)) {
-        this.appendLog(a, [{ kind: 'system', text: '↺ The office server restarted. Starting over from the queue.' }]);
+        this.appendLog(a, [{ kind: 'system', text: this.preservesReviewDesk(a)
+          ? PRESERVED_REVIEW_DESK : '↺ The office server restarted. Starting over from the queue.' }]);
         const rec = a.task === 'qa' ? this.state.qa.find((q) => q.qaAgentId === a.id && q.status === 'testing') : undefined;
         if (rec) this.setQa(rec, { status: 'queued' });
         if (fix) this.setQa(fix, { status: 'failed' });
@@ -1117,7 +1120,7 @@ export class Swarm {
       cli: a.cli,
       host: a.host === 'box' ? 'box' : 'local',
       profile: a.profile ?? 'generic',
-      ...(a.reviewLocalDesk || a.profile === 'review' || retainedReviewBox ? { keepsLocalReviewDesk: true } : {}),
+      ...(this.preservesReviewDesk(a) ? { keepsLocalReviewDesk: true } : {}),
       ...(retainedReviewBox ? { keepsReviewBox: true } : {}),
       profileRun: a.profileRun ? (({ request: _request, report: _report, plan: _plan, execution: _execution, ...view }) => view)(a.profileRun) : null,
       ...(a.host === 'box' ? { cloud: this.boxMachines.stateOf(a.machine ?? machineName(a.id)), needsSignIn: !!a.needsSignIn } : {}),
@@ -1466,9 +1469,18 @@ export class Swarm {
     return this.state.retainedReviewBoxes?.find(box => box.agentId === agentId);
   }
 
+  private preservesReviewDesk(a: PersistedAgent) {
+    return a.reviewLocalDesk === true || a.profile === 'review' || !!this.retainedReviewBox(a.id) ||
+      this.state.retainedReviewMachines?.includes(a.machine ?? machineName(a.id)) === true;
+  }
+
+  private requireGenericDesk(a: PersistedAgent) {
+    if (this.preservesReviewDesk(a)) throw new HttpError(409, PRESERVED_REVIEW_DESK);
+  }
+
   private keepsLocalReviewDesk(machine: string) {
-    return this.state.retainedReviewBoxes?.some(box => box.machine === machine) ||
-      this.state.agents.some(a => (a.machine ?? machineName(a.id)) === machine && (a.reviewLocalDesk || a.profile === 'review'));
+    return this.state.retainedReviewMachines?.includes(machine) || this.state.retainedReviewBoxes?.some(box => box.machine === machine) ||
+      this.state.agents.some(a => (a.machine ?? machineName(a.id)) === machine && this.preservesReviewDesk(a));
   }
 
   private recordReviewBoxCreation(machine: string, box: BoxInfo, api: BoxApi) {
@@ -2152,9 +2164,10 @@ export class Swarm {
       const r = await this.backend.sweepDesks(repo.fullName, keep);
       for (const a of agents) if (a.machine && this.state.agents.includes(a)) {
         const machine = a.machine;
-        if (a.host === 'box') {
-          r.branches += await this.boxActivity(a, () => this.boxMachines.sweep(machine, repo.fullName, keep.branches)).catch(() => 0);
-        } else if (!this.keepsLocalReviewDesk(machine)) {
+        if (a.host === 'box' && !this.preservesReviewDesk(a)) {
+          r.branches += await this.boxActivity(a, () => this.boxMachines.sweep(machine, repo.fullName, keep.branches,
+            () => a.host === 'box' && this.state.agents.includes(a) && !this.preservesReviewDesk(a))).catch(() => 0);
+        } else if (a.host !== 'box' && !this.keepsLocalReviewDesk(machine)) {
           r.branches += await this.backend.machines.sweep(machine, repo.fullName, keep.branches,
             () => a.host !== 'box' && this.state.agents.includes(a) && !this.keepsLocalReviewDesk(machine)).catch(() => 0);
         }
@@ -3468,7 +3481,7 @@ export class Swarm {
 
   private canResumeIssue(a: PersistedAgent): boolean {
     const rt = this.agentRt.get(a.id);
-    return a.role !== 'ceo' && a.task === 'issue' && (a.status === 'stopped' || a.status === 'error')
+    return a.role !== 'ceo' && !this.preservesReviewDesk(a) && a.task === 'issue' && (a.status === 'stopped' || a.status === 'error')
       && a.issueNumber !== null && !!a.branch && !a.prNumber && !a.prUrl && !a.sessionId
       && !!rt && !rt.session && !rt.pendingBoxStart && !rt.terminal?.live && !a.needsSignIn
       && !this.issuePreparations.has(a.id) && !this.dropping.has(a.id);
@@ -3477,13 +3490,15 @@ export class Swarm {
   /** Manager-confirmed recovery only; stale UI state cannot restart another task. */
   async resumeIssue(agentId: string, repoId: string, issueNumber: number) {
     const a = this.agent(agentId);
+    this.requireGenericDesk(a);
     if (a.repoId !== repoId || a.issueNumber !== issueNumber || !this.canResumeIssue(a)) throw new HttpError(409, 'This interrupted issue can no longer be resumed. Refresh the office and check the agent.');
     return this.assignIssue(agentId, issueNumber, undefined, false, a.branch!);
   }
 
   private async assignIssue(agentId: string, issueNumber: number, note?: string, waitForDeps = false, resumeBranch?: string) {
-    if (!genericWorker(this.agent(agentId))) throw new HttpError(409, 'This worker is reserved for manual profile tasks. Switch to Generic worker to assign issues.');
     const a = this.agent(agentId);
+    if (!genericWorker(a)) throw new HttpError(409, 'This worker is reserved for manual profile tasks.');
+    this.requireGenericDesk(a);
     const repo = this.repo(a.repoId);
     this.requirePlanReady(repo, a);
     if (a.role === 'ceo') throw new HttpError(400, `${a.name} runs the company; give issues to the agents on the floors.`);
@@ -3669,15 +3684,20 @@ export class Swarm {
   /** job: the PR fix or QA run this desk is for; if the desk can't be set up, the PR pays for it, not the agent. */
   private async prepare(a: PersistedAgent, repo: PersistedRepo, base: { pr?: number; preserve?: boolean }, branch: string, job?: PrepJob): Promise<{ cwd: string; deps: DepsOutcome } | null> {
     try {
+      this.requireGenericDesk(a);
       this.requirePlanReady(repo, a);
       if (this.repoRt.get(repo.id)?.cloneStatus !== 'ready') await this.cloneRepo(repo.id);
+      this.requireGenericDesk(a);
       const note = (text: string) => this.appendLog(a, [{ kind: 'system', text }]);
       const cwd = await setUpDesk(this.agentRt.get(a.id)?.terminal, {
         release: () => this.releaseDesk(a, repo),
-        prepare: () => base.preserve && !a.machine && a.host !== 'box'
+        prepare: () => {
+          this.requireGenericDesk(a);
           // An interrupted legacy desk must not migrate to a different clone.
-          ? this.backend.prepareDesk(repo.fullName, { defaultBranch: repo.defaultBranch, preserve: true }, this.agentSlug(a), branch, note)
-          : this.machinesFor(a).prepareDesk(this.machineOf(a), repo.fullName, { defaultBranch: repo.defaultBranch, pr: base.pr, ...(base.preserve ? { preserve: true } : {}) }, branch, note),
+          return base.preserve && !a.machine && a.host !== 'box'
+            ? this.backend.prepareDesk(repo.fullName, { defaultBranch: repo.defaultBranch, preserve: true }, this.agentSlug(a), branch, note)
+            : this.machinesFor(a).prepareDesk(this.machineOf(a), repo.fullName, { defaultBranch: repo.defaultBranch, pr: base.pr, ...(base.preserve ? { preserve: true } : {}) }, branch, note);
+        },
       });
       if (base.preserve && !a.machine && a.host !== 'box') a.legacyDeskSlug = path.basename(cwd);
       this.deskAlerts.delete(a.id);
@@ -4268,9 +4288,11 @@ export class Swarm {
   /** Manager's "send to QA" for any open PR (including ones opened by people); with `agentId`, that free agent tests it now. */
   async sendToQa(repoId: string, prNumber: number, agentId?: string) {
     if (agentId && this.movingReviewAgents.has(agentId)) throw new HttpError(409, 'Wait for the Review host move to finish.');
-    if (agentId && !genericWorker(this.agent(agentId))) throw new HttpError(409, 'This worker is reserved for manual profile tasks. Switch to Generic worker for PR QA.');
+    const tester = agentId ? this.agent(agentId) : null;
+    if (tester && !genericWorker(tester)) throw new HttpError(409, 'This worker is reserved for manual profile tasks.');
+    if (tester) this.requireGenericDesk(tester);
     const repo = this.repo(repoId);
-    this.requirePlanReady(repo, agentId ? this.agent(agentId) : undefined);
+    this.requirePlanReady(repo, tester ?? undefined);
     const pr = this.repoRt.get(repo.id)?.pulls.find((p) => p.number === prNumber && p.state === 'OPEN');
     if (!pr) throw new HttpError(404, `PR #${prNumber} is not open on ${repo.fullName}`);
     const rec = this.state.qa.find((q) => q.repoId === repo.id && q.prNumber === prNumber);
@@ -4283,7 +4305,6 @@ export class Swarm {
       if (rec.preQa) Object.assign(rec, { fixReason: rec.preQa.fixReason, preQa: null }); // QA gets the test it was queued for
     }
     const dev = this.state.agents.find((a) => a.repoId === repo.id && a.role !== 'ceo' && a.task !== 'qa' && (a.prNumber === prNumber || a.branch === pr.headRefName));
-    const tester = agentId ? this.agent(agentId) : null;
     if (tester && (tester.repoId !== repo.id || tester.role === 'ceo')) throw new HttpError(400, `${tester.name} doesn't work on ${repo.fullName}`);
     if (tester && BUSY.includes(tester.status)) throw new HttpError(409, `${tester.name} is busy: ${this.agentDoing(tester)}`);
     if (tester) this.ensureUsage(tester, 'qa');
@@ -4321,7 +4342,7 @@ export class Swarm {
   }
 
   private async runQa(a: PersistedAgent, repo: PersistedRepo, rec: QaRecord) {
-    if (!genericWorker(a)) return;
+    if (!genericWorker(a) || this.preservesReviewDesk(a)) return;
     if (!compatibleHost(repo.appStarter, a.host ?? 'local')) return;
     if (this.cloudWorkPaused(a)) return;
     if (this.backend.allowWork && !this.backend.allowWork('qa', a)) return;
@@ -4569,7 +4590,7 @@ export class Swarm {
 
   /** Send a failed PR back to the agent who wrote it (or any free agent on the floor). */
   private async runFix(dev: PersistedAgent, repo: PersistedRepo, rec: QaRecord) {
-    if (!genericWorker(dev)) return;
+    if (!genericWorker(dev) || this.preservesReviewDesk(dev)) return;
     if (!compatibleHost(repo.appStarter, dev.host ?? 'local')) return;
     if (this.cloudWorkPaused(dev)) return;
     if (this.backend.allowWork && !this.backend.allowWork('fix', dev)) return;
@@ -4757,6 +4778,7 @@ export class Swarm {
     const a = this.agent(id);
     if (a.role === 'ceo') return this.messageCeo(text);
     if (a.task === 'profile' || !genericWorker(a)) throw new HttpError(409, 'Use the profile task controls. A message cannot approve or resume a deployment.');
+    if (a.task !== 'analysis') this.requireGenericDesk(a);
     const repo = this.repo(a.repoId);
     if (!text.trim()) throw new HttpError(400, 'Empty message');
     const rt = this.agentRt.get(id)!;
@@ -4858,7 +4880,7 @@ export class Swarm {
    * else instead of waiting for the manager to reset them.
    */
   private isFree(a: PersistedAgent) {
-    if (!genericWorker(a) || a.task === 'profile') return false;
+    if (!genericWorker(a) || a.task === 'profile' || this.preservesReviewDesk(a)) return false;
     if (this.movingReviewAgents.has(a.id)) return false;
     if (this.quotaWaiting.has(a.id)) return false;
     if (a.task === 'analysis') return false; // Reserved for manual follow-ups until Clear desk or an explicit new task.

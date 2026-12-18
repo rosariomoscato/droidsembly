@@ -388,7 +388,8 @@ export function AgentSetup({ agent }: { agent: Agent }) {
       {(agent.cli || (ceo ? DEFAULT_CEO_CLI : defaultCli)) === 'opencode' && <OpenCodeConnections agent={agent} />}
       {agent.host === 'box' && <p className="muted small"><T>A ready Box describes its machine, not provider authentication or quota. Finish Sign in in this agent’s terminal and check its model before assigning work.</T></p>}
       {!ceo && agent.host === 'box' && <p className="muted small"><T>Review and Deploy are reserved for manual tasks, not automatic issues or PR QA. Clear the desk before changing profile; the same Box and logins are retained.</T></p>}
-      {!ceo && agent.host !== 'box' && <p className="muted small"><T>Application review runs on this computer and is started manually from the terminal. Use Generic worker for issues, PR QA and fixes. Clear the desk before changing profile.</T></p>}
+      {!ceo && agent.keepsLocalReviewDesk && <p className="muted small"><T>This worker has a preserved Review desk. Use a separate Generic worker for issues and PRs.</T></p>}
+      {!ceo && agent.host !== 'box' && !agent.keepsLocalReviewDesk && <p className="muted small"><T>Application review runs on this computer and is started manually from the terminal. Use Generic worker for issues, PR QA and fixes. Clear the desk before changing profile.</T></p>}
       <LookEditor agent={agent} />
       <PromptPreview agent={agent} />
       <p className="muted small"><T>Name and model save when you leave them; the rest, and looks, as you pick them. Running sessions aren’t restarted.</T></p>
