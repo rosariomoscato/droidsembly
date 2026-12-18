@@ -80,6 +80,11 @@ or restarting the office does not attest ownership of the existing worktree.
 The local desk cleanup keeps `swarm/profile-*` branches. A previous task branch
 can be the only reference to commits made on that desk, even after the worktree
 switches to a later task. Branches therefore accumulate as Review tasks run.
+Local Review desks stay in place after the worker leaves or the project is
+disconnected. Find their files at
+`<SWARM_HOME>/machines/<machine>/work/<owner>__<repo>/`. The office's state
+keeps the machine names in `preservedReviewDesks` (or in the retained Box records
+for workers with a retained Box). No patch archive replaces the original files.
 
 ## Application review
 

@@ -240,6 +240,8 @@ interface RetainedReviewBox {
 interface Persisted {
   agentDefaultsVersion: 1;
   retainedReviewBoxes?: RetainedReviewBox[];
+  /** Local Review machines that stay in place after their worker leaves. */
+  preservedReviewDesks?: string[];
   /** Older candidates wrote only machine names. Quarantine those until ownership is resolved. */
   retainedReviewMachines?: string[];
   aiUsage?: AiUsageObservation[];
@@ -705,6 +707,8 @@ export class Swarm {
         agentDefaultsVersion: 1,
         retainedReviewBoxes: Array.isArray(loaded.retainedReviewBoxes) ? loaded.retainedReviewBoxes.filter(box =>
           box && typeof box.agentId === 'string' && typeof box.machine === 'string' && typeof box.id === 'string' && box.id.length > 0) : [],
+        preservedReviewDesks: Array.isArray(loaded.preservedReviewDesks) ? loaded.preservedReviewDesks.filter(machine =>
+          typeof machine === 'string' && machine.length > 0) : [],
         retainedReviewMachines: Array.isArray(loaded.retainedReviewMachines) ? loaded.retainedReviewMachines.filter(m => typeof m === 'string') : [],
         // Missing legacy defaults meant Claude; do not inherit the new-office proposal.
         settings: { ...this.state.settings, defaultCli: 'claude', defaultModel: DEFAULT_MODEL, ...loaded.settings },
@@ -1470,8 +1474,15 @@ export class Swarm {
   }
 
   private preservesReviewDesk(a: PersistedAgent) {
+    const machine = a.machine ?? machineName(a.id);
     return a.reviewLocalDesk === true || a.profile === 'review' || !!this.retainedReviewBox(a.id) ||
-      this.state.retainedReviewMachines?.includes(a.machine ?? machineName(a.id)) === true;
+      this.hasPreservedReviewDesk(machine);
+  }
+
+  private hasPreservedReviewDesk(machine: string) {
+    return this.state.preservedReviewDesks?.includes(machine) === true ||
+      this.state.retainedReviewMachines?.includes(machine) === true ||
+      this.state.retainedReviewBoxes?.some(box => box.machine === machine) === true;
   }
 
   private requireGenericDesk(a: PersistedAgent) {
@@ -1479,7 +1490,7 @@ export class Swarm {
   }
 
   private keepsLocalReviewDesk(machine: string) {
-    return this.state.retainedReviewMachines?.includes(machine) || this.state.retainedReviewBoxes?.some(box => box.machine === machine) ||
+    return this.hasPreservedReviewDesk(machine) ||
       this.state.agents.some(a => (a.machine ?? machineName(a.id)) === machine && this.preservesReviewDesk(a));
   }
 
@@ -3236,6 +3247,11 @@ export class Swarm {
     if (a.role === 'ceo') throw new HttpError(409, `${a.name} runs the company and can't be let go.`);
     if (!force && this.state.agents.filter((x) => x.repoId === a.repoId).length <= 1) {
       throw new HttpError(409, `${a.name} is the only agent on this floor, and every floor keeps at least one.`);
+    }
+    // The same snapshot that removes the worker must still protect their machine.
+    // A Review desk is only created on a machine, never in the legacy floor desk.
+    if (a.machine && this.preservesReviewDesk(a) && !this.hasPreservedReviewDesk(a.machine)) {
+      (this.state.preservedReviewDesks ??= []).push(a.machine);
     }
     for (const r of this.state.requests.filter((x) => x.kind === 'let-go' && x.agentId === id && x.status === 'pending')) {
       this.decide(r, { status: 'approved', note: 'They were let go directly.', decidedBy: 'manager' });

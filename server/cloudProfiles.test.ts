@@ -263,6 +263,54 @@ describe('manual local review', () => {
     },
   );
 
+  it('preserves local Review files after automatic dismissal and restart while cleaning an ordinary Generic machine', async () => {
+    const { backend, swarm, repo } = await connectedOffice();
+    const review = swarm.hireAgent(repo.id, { host: 'local', profile: 'review' });
+    const generic = swarm.hireAgent(repo.id, { host: 'local', profile: 'generic' });
+    const reviewMachine = swarm['agent'](review.id).machine!;
+    const genericMachine = swarm['agent'](generic.id).machine!;
+    const desk = path.join(home, 'machines', reviewMachine, 'work', repo.fullName.replace('/', '__'));
+    await fs.mkdir(desk, { recursive: true });
+    try {
+      await git(['init', '-q'], { cwd: desk });
+      await fs.writeFile(path.join(desk, 'staged.txt'), 'staged Review work');
+      await git(['add', 'staged.txt'], { cwd: desk });
+      await fs.writeFile(path.join(desk, 'untracked.txt'), 'untracked Review work');
+      const index = await fs.readFile(path.join(desk, '.git', 'index'));
+      vi.spyOn(backend.machines, 'list').mockResolvedValue([reviewMachine, genericMachine]);
+      const remove = vi.spyOn(backend.machines, 'remove').mockResolvedValue({ removed: true, patches: [] });
+      swarm.updateAgent(review.id, { profile: 'generic' });
+      swarm.updateSettings({ scaling: 'auto' });
+      const leaving = swarm['newLetGo'](swarm['agent'](review.id), 'Synthetic team change');
+      swarm['applyTeamChanges']();
+      expect(leaving.status).toBe('approved');
+      expect(leaving.decidedBy).toBe('auto');
+      swarm.fireAgent(generic.id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(remove).toHaveBeenCalledWith(genericMachine);
+      expect(remove).not.toHaveBeenCalledWith(reviewMachine);
+      await swarm['writeState']();
+
+      const restored = new Swarm(backend);
+      const starting = restored.init();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await starting;
+      try {
+        expect(restored.snapshot().agents.some(a => a.id === review.id)).toBe(false);
+        expect(restored['state'].preservedReviewDesks).toContain(reviewMachine);
+        await restored['sweepMachines']();
+        expect(remove).not.toHaveBeenCalledWith(reviewMachine);
+        expect(await fs.readFile(path.join(desk, '.git', 'index'))).toEqual(index);
+        expect(await fs.readFile(path.join(desk, 'staged.txt'), 'utf8')).toBe('staged Review work');
+        expect(await fs.readFile(path.join(desk, 'untracked.txt'), 'utf8')).toBe('untracked Review work');
+      } finally {
+        await shutdownWithFakeClock(restored);
+      }
+    } finally {
+      await fs.rm(path.join(home, 'machines', reviewMachine), { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it.each(['inventory', 'auth check'])('refuses to pause while a wake-capable OpenCode %s is already in flight', async operation => {
     const { swarm, worker, agent } = await office();
     const api = swarm.cloud.boxApi()!;
