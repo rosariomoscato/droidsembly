@@ -132,7 +132,9 @@ export class BoxMachines implements MachineProvider {
   /** Its Box when it's running right now, else null (housekeeping leaves paused Boxes asleep). */
   private async running(machine: string): Promise<string | null> {
     const api = this.deps.api();
-    const id = await this.boxId(machine).catch(() => null);
+    const bound = this.deps.retainedId?.(machine) || this.deps.unresolvedRetention?.(machine);
+    const cached = bound ? undefined : this.ids.get(machine);
+    const id = cached ?? await this.boxId(machine).catch(() => null);
     if (!id) return null;
     if (!api || this.deps.api() !== api) return null;
     const info = await api.get(id).catch(() => null);

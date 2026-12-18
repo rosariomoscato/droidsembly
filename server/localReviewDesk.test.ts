@@ -149,15 +149,23 @@ it('refuses a worktree belonging to a different clone', { timeout: 25_000 }, asy
   expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
 });
 
-it.each(['unpopulated', 'populated', 'initializing', 'missing-link'])('preserves an unattributable %s registration in the same clone', { timeout: 25_000 }, async mode => {
-  const f = fixture(`external-${mode}`);
+it.each(['unpopulated', 'populated', 'initializing', 'missing-link', 'aliased-missing-link'])('preserves an unattributable %s registration in the same clone', { timeout: 25_000 }, async mode => {
+  const f = fixture(mode === 'aliased-missing-link' ? 'alias' : `external-${mode}`);
+  const missingLink = mode === 'missing-link' || mode === 'aliased-missing-link';
+  let registeredDesk = f.cwd;
+  if (mode === 'aliased-missing-link') {
+    const physical = await fs.mkdtemp(path.join(source.root, 'physical-'));
+    await fs.mkdir(path.dirname(path.dirname(f.cwd)), { recursive: true });
+    await fs.symlink(physical, path.dirname(f.cwd), process.platform === 'win32' ? 'junction' : 'dir');
+    registeredDesk = path.join(physical, path.basename(f.cwd));
+  }
   const git = exec.git;
   const external = vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
     if (args.includes('worktree') && args.includes('add')) {
       await git(['worktree', 'add',
         ...(mode === 'populated' ? [] : ['--no-checkout']),
         ...(mode === 'initializing' ? ['--lock', '--reason', 'initializing'] : []),
-        '-b', 'swarm/profile-external', f.cwd, source.commit], opts);
+        '-b', 'swarm/profile-external', registeredDesk, source.commit], opts);
       throw new Error('external registration won the race');
     }
     return git(args, opts);
@@ -171,9 +179,9 @@ it.each(['unpopulated', 'populated', 'initializing', 'missing-link'])('preserves
       return [name, (await fs.lstat(file)).isDirectory() ? null : await fs.readFile(file)];
     }));
   const before = await snapshot();
-  if (mode === 'missing-link') await fs.unlink(path.join(f.cwd, '.git'));
+  if (missingLink) await fs.unlink(path.join(f.cwd, '.git'));
   const commands = vi.spyOn(exec, 'git');
-  await expect(f.prep()).rejects.toThrow(mode === 'missing-link' ? 'incomplete Git registration' : 'no verifiable app registration or ownership');
+  await expect(f.prep()).rejects.toThrow(missingLink ? 'incomplete Git registration' : 'no verifiable app registration or ownership');
   expect(commands.mock.calls.every(([args]) =>
     !args.some(arg => ['prune', 'repair', 'remove', 'unlock', 'checkout', 'read-tree', 'fetch'].includes(arg)))).toBe(true);
   expect(await snapshot()).toEqual(before);

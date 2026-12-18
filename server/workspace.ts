@@ -914,6 +914,17 @@ function lstatIfPresent(dir: string) {
   });
 }
 
+/** Normalize aliases even when the last part of a registered worktree path is missing. */
+async function reviewWorktreePath(dir: string): Promise<string> {
+  try {
+    return await fs.realpath(dir);
+  } catch (err) {
+    const parent = path.dirname(dir);
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || parent === dir) throw err;
+    return path.join(await reviewWorktreePath(parent), path.basename(dir));
+  }
+}
+
 async function reviewDeskGitDir(clone: string, cwd: string) {
   if (!(await lstatIfPresent(cwd))?.isDirectory() || !(await lstatIfPresent(path.join(cwd, '.git')))?.isFile()) {
     throw new Error('The local review desk is missing or is not a worktree; its files were left untouched.');
@@ -1031,11 +1042,14 @@ export function prepareMachineReviewDesk(machine: string, fullName: string, bran
       await reviewOwnership(clone, gitDir);
     } else {
       const registrations = await git(['worktree', 'list', '--porcelain', '-z'], { cwd: clone });
-      if (registrations.split('\0\0').some(record => {
+      const deskPath = await reviewWorktreePath(cwd);
+      for (const record of registrations.split('\0\0')) {
         const header = record.split('\0', 1)[0];
-        return header.startsWith('worktree ') && samePath(path.resolve(header.slice('worktree '.length)), path.resolve(cwd));
-      })) {
-        throw new Error('The local Review desk has an incomplete Git registration. Files and Git metadata were left untouched.');
+        if (!header.startsWith('worktree ')) continue;
+        const registered = await reviewWorktreePath(path.resolve(header.slice('worktree '.length)));
+        if (samePath(registered, deskPath)) {
+          throw new Error('The local Review desk has an incomplete Git registration. Files and Git metadata were left untouched.');
+        }
       }
     }
     const commit = await pinReviewCommit(clone);

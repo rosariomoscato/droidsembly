@@ -9,6 +9,7 @@ function office() {
   s.state = { agents, aiResources: {}, aiQuotas: {}, aiGroups: {}, qa: [], repos: [], settings: { runtime: 'terminal', defaultCli: 'opencode', defaultModel: '', pacingSessions: 1, sessionLimit: 0 }, ceo: { queue: [{ kind: 'chat', text: 'fixture' }], job: null } };
   s.backend = { terminals: true, demo: true };
   s.quotaWaiting = new Map();
+  s.movingReviewAgents = new Map();
   s.repoRt = new Map([['repo', { pulls: [{ number: 1, headRefName: 'branch' }] }]]);
   s.prepStrikes = new Map();
   s.save = vi.fn(); s.emitUsage = vi.fn(); s.emitAgent = vi.fn(); s.emitCeo = vi.fn(); s.postMessage = vi.fn();
