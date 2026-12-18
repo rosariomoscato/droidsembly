@@ -1,6 +1,8 @@
+import fs from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
 import { createDemoBackend } from './demo.ts';
+import { DEFAULT_CLOUD } from '../shared/cloud.ts';
 import { Swarm } from './swarm.ts';
 
 const { home } = vi.hoisted(() => ({ home: `${process.env.SWARM_HOME}/cloud-profiles` }));
@@ -119,7 +121,8 @@ describe('manual local review', () => {
   });
 
   it('moves an idle Review only after pausing its same Box and retains it across restart and cleanup', async () => {
-    const { backend, swarm, worker, agent } = await office();
+    const { backend, swarm, repo, worker, agent } = await office();
+    swarm.updateSettings({ cloud: { ...DEFAULT_CLOUD, boxLimit: 1 } });
     const machine = swarm['agent'](worker.id).machine!;
     const id = (await swarm['boxMachines'].boxId(machine))!;
     const api = swarm.cloud.boxApi()!;
@@ -139,22 +142,165 @@ describe('manual local review', () => {
     expect(() => swarm.updateAgent(worker.id, { profile: 'generic' })).toThrow('host move');
     expect(() => swarm.startProfile(worker.id, { instructions: 'Review the app' })).toThrow('cleanup');
     expect(() => swarm.fireAgent(worker.id)).toThrow('host move');
+    expect(() => swarm.disconnectRepo(repo.id)).toThrow('host move');
+    await expect(swarm.openCodeModels(worker.id)).rejects.toThrow('host move');
+    await expect(swarm.setCloudKey('')).rejects.toThrow('Review move');
     finishPause();
     await moving;
     expect(agent()).toMatchObject({ host: 'local', profile: 'review', status: 'idle' });
     expect(await api.get(id)).toMatchObject({ id, status: 'paused' });
     expect(run).not.toHaveBeenCalled();
-    await swarm['writeState']();
+    const persisted = JSON.parse(await fs.readFile(`${home}/state.json`, 'utf8'));
+    expect(persisted.agents.find((a: { id: string }) => a.id === worker.id).host).toBeUndefined();
+    expect(persisted.retainedReviewBoxes).toContainEqual({ agentId: worker.id, machine, id });
     const restored = new Swarm(backend);
     const startup = restored.init();
     await vi.advanceTimersByTimeAsync(10_000);
     await startup;
+    expect(restored.snapshot().agents.find(a => a.id === worker.id)).toMatchObject({ host: 'local', profile: 'review' });
+    expect(restored.cloud.countedBoxes()).toBeNull();
+    expect(() => restored.hireAgent(repo.id, { host: 'box', strict: true })).toThrow('Box limit (1)');
+    restored.disconnectRepo(repo.id);
+    await restored.setCloudKey('');
+    await restored.setCloudKey('demo-key');
     await restored['sweepMachines']();
     await restored.deleteCloudOrphans();
     expect(remove).not.toHaveBeenCalledWith(id);
     expect(await api.get(id)).toMatchObject({ id, status: 'paused' });
-    expect(restored.snapshot().agents.find(a => a.id === worker.id)).toMatchObject({ host: 'local', profile: 'review' });
     await restored.shutdown();
+  });
+
+  it('refuses an unowned local desk before releasing its terminal or preparing Review', async () => {
+    const { backend, swarm, repo } = await connectedOffice();
+    const worker = swarm.hireAgent(repo.id, { host: 'local', profile: 'review' });
+    const terminal = swarm['terminalFor'](swarm['agent'](worker.id));
+    terminal.releaseIdle = vi.fn(async () => undefined);
+    const release = vi.spyOn(backend.machines, 'release');
+    const prepare = vi.spyOn(backend.machines, 'prepareReviewDesk');
+    vi.spyOn(backend.machines, 'releaseReviewDesk').mockRejectedValueOnce(new Error('Unowned worktree'));
+    swarm.startProfile(worker.id, { instructions: 'Review the app' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(swarm.profileReport(worker.id)).toMatchObject({ phase: 'error', report: 'Unowned worktree' });
+    expect(release).not.toHaveBeenCalled();
+    expect(terminal.releaseIdle).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it.each(['inventory', 'auth check'])('refuses to pause while a wake-capable OpenCode %s is already in flight', async operation => {
+    const { swarm, worker, agent } = await office();
+    const api = swarm.cloud.boxApi()!;
+    const run = api.run.bind(api);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const command = vi.spyOn(api, 'run').mockImplementationOnce(async (...args) => {
+      await pending;
+      return run(...args);
+    });
+    const pause = vi.spyOn(api, 'pause');
+    const querying = operation === 'inventory' ? swarm.openCodeModels(worker.id) : swarm.refreshOpenCodeSignIn(worker.id);
+    await vi.advanceTimersByTimeAsync(0);
+    try {
+      expect(command).toHaveBeenCalledOnce();
+      await expect(swarm.updateAgent(worker.id, { host: 'local' })).rejects.toThrow('Box operations');
+      expect(pause).not.toHaveBeenCalled();
+      expect(agent().host).toBe('box');
+    } finally {
+      finish();
+      await querying;
+    }
+    await swarm.updateAgent(worker.id, { host: 'local' });
+    expect(agent().host).toBe('local');
+  });
+
+  it('keeps the previous host and leaves no retention or temp snapshot on commit failure', async () => {
+    const { swarm, worker, agent } = await office();
+    const persisted = () => fs.readFile(`${home}/state.json`, 'utf8');
+    await swarm['writeState']();
+    const before = await persisted();
+    const rename = fs.rename.bind(fs);
+    const failed = vi.spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (String(source).startsWith(`${home}/state.json.`) && String(source) !== `${home}/state.json.tmp`) throw new Error('simulated rename failure');
+      return rename(source, target);
+    });
+    await expect(swarm.updateAgent(worker.id, { host: 'local' })).rejects.toThrow('stays assigned');
+    expect(agent().host).toBe('box');
+    expect(swarm['retainedReviewBox'](worker.id)).toBeUndefined();
+    expect(await persisted()).toBe(before);
+    expect(await fs.readdir(home)).not.toContainEqual(expect.stringMatching(/^state\.json\..*\.tmp$/));
+    failed.mockRestore();
+    await swarm.updateAgent(worker.id, { host: 'local' });
+    expect(agent().host).toBe('local');
+  });
+
+  it('rechecks the pause after staging the state and serializes a concurrent save', async () => {
+    const { swarm, worker, agent } = await office();
+    const api = swarm.cloud.boxApi()!;
+    const id = (await swarm['boxMachines'].boxId(swarm['agent'](worker.id).machine!))!;
+    const write = fs.writeFile.bind(fs);
+    let staged!: () => void;
+    let proceed!: () => void;
+    const staging = new Promise<void>(resolve => { staged = resolve; });
+    const pending = new Promise<void>(resolve => { proceed = resolve; });
+    vi.spyOn(fs, 'writeFile').mockImplementation(async (file, data, options) => {
+      await write(file, data, options);
+      if (!String(file).startsWith(`${home}/state.json.`) || String(file) === `${home}/state.json.tmp`) return;
+      staged();
+      await pending;
+    });
+    const moving = swarm.updateAgent(worker.id, { host: 'local' });
+    const rejected = expect(moving).rejects.toThrow('stays assigned');
+    await staging;
+    const saving = swarm['writeState']();
+    try {
+      await expect(swarm.openCodeModels(worker.id)).rejects.toThrow('host move');
+      expect(await api.get(id)).toMatchObject({ status: 'paused' });
+      await api.run(id, 'synthetic external wake');
+    } finally {
+      proceed();
+    }
+    await rejected;
+    await saving;
+    const state = JSON.parse(await fs.readFile(`${home}/state.json`, 'utf8'));
+    expect(state.agents.find((a: { id: string }) => a.id === worker.id).host).toBe('box');
+    expect(state.retainedReviewBoxes).toBeUndefined();
+    expect(agent().host).toBe('box');
+  });
+
+  it('does not return to a same-label replacement, and only the retained ID is protected', async () => {
+    const { swarm, worker, agent } = await office();
+    const machine = swarm['agent'](worker.id).machine!;
+    const api = swarm.cloud.boxApi()!;
+    const original = (await api.list()).find(box => box.labels.includes(`m:${machine}`))!;
+    await swarm.updateAgent(worker.id, { host: 'local' });
+    await api.remove(original.id);
+    const creating = api.create({ name: original.name, labels: original.labels, size: 'small' });
+    await vi.advanceTimersByTimeAsync(2500);
+    const replacement = await creating;
+    await api.pause(replacement.id);
+    const create = vi.spyOn(api, 'create');
+    const resume = vi.spyOn(api, 'resume');
+    await expect(swarm.updateAgent(worker.id, { host: 'box' })).rejects.toThrow('stays local');
+    expect(agent().host).toBe('local');
+    expect(create).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+    expect(await swarm.deleteCloudOrphans()).toMatchObject({ deleted: 1 });
+    expect(await api.get(replacement.id)).toBeNull();
+  });
+
+  it('can return to the same paused Box at the quota limit without creating a Box', async () => {
+    const { swarm, worker, agent } = await office();
+    swarm.updateSettings({ cloud: { ...DEFAULT_CLOUD, boxLimit: 1 } });
+    const api = swarm.cloud.boxApi()!;
+    const [original] = await api.list();
+    await swarm.updateAgent(worker.id, { host: 'local' });
+    const create = vi.spyOn(api, 'create');
+    const resume = vi.spyOn(api, 'resume');
+    await swarm.updateAgent(worker.id, { host: 'box' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(agent().host).toBe('box');
+    expect(resume).toHaveBeenCalledWith(original.id);
+    expect(create).not.toHaveBeenCalled();
+    expect(await api.get(original.id)).toMatchObject({ id: original.id });
   });
 
   it.each(['rejected', 'unconfirmed'])('keeps host and profile on a %s Box pause', async mode => {

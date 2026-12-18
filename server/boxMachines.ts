@@ -52,6 +52,9 @@ const LIVE: BoxInfo['status'][] = ['running', 'idle', 'creating'];
 export interface BoxMachinesDeps {
   api: () => BoxApi | null;
   office: () => string;
+  retainedId?: (machine: string) => string | undefined;
+  unresolvedRetention?: (machine: string) => boolean;
+  protects?: (box: Pick<BoxInfo, 'id' | 'labels'>) => boolean;
   size: () => BoxSize;
   versions: BoxVersions;
   /** Install only this machine's coding agent. Omitted by legacy callers: all CLIs. */
@@ -113,6 +116,9 @@ export class BoxMachines implements MachineProvider {
 
   /** The machine's Box id, looked up on the account once (null: it has none). */
   async boxId(machine: string): Promise<string | null> {
+    const retained = this.deps.retainedId?.(machine);
+    if (retained) return (await this.existingReviewBox(machine, retained)).id;
+    if (this.deps.unresolvedRetention?.(machine)) throw new Error('The previous Review Box has no verified ID.');
     const known = this.ids.get(machine);
     if (known) return known;
     const api = this.deps.api();
@@ -125,9 +131,12 @@ export class BoxMachines implements MachineProvider {
 
   /** Its Box when it's running right now, else null (housekeeping leaves paused Boxes asleep). */
   private async running(machine: string): Promise<string | null> {
-    const id = this.ids.get(machine) ?? (await this.boxId(machine).catch(() => null));
+    const api = this.deps.api();
+    const id = await this.boxId(machine).catch(() => null);
     if (!id) return null;
-    const info = await this.deps.api()?.get(id).catch(() => null);
+    if (!api || this.deps.api() !== api) return null;
+    const info = await api.get(id).catch(() => null);
+    if (this.deps.api() !== api) return null;
     if (!info) {
       if (info === null) this.ids.delete(machine);
       return null;
@@ -138,6 +147,9 @@ export class BoxMachines implements MachineProvider {
 
   /** The machine's Box, created, running and set up: the first time takes a few minutes. */
   ensure(machine: string, note?: (text: string) => void): Promise<string> {
+    if (!this.deps.retainedId?.(machine) && this.deps.unresolvedRetention?.(machine)) {
+      return Promise.reject(new Error('The previous Review Box has no verified ID.'));
+    }
     // A new task must wake the Box after, not race against, an idle pause.
     const pausing = this.pausing.get(machine);
     if (pausing) return pausing.catch(() => undefined).then(() => this.ensure(machine, note));
@@ -157,7 +169,15 @@ export class BoxMachines implements MachineProvider {
     }
     // Set up earlier this run: just make sure it's awake.
     return previous.promise.then(async (id) => {
-      const info = await this.api().get(id);
+      const api = this.api();
+      const retained = this.deps.retainedId?.(machine);
+      if (retained && (await this.existingReviewBox(machine, retained)).id !== id) {
+        throw new Error('The previous Box is not the retained Review Box.');
+      }
+      const info = await api.get(id);
+      if (retained && (this.deps.api() !== api || info?.id !== id || !['paused', 'running', 'idle'].includes(info.status))) {
+        throw new Error('The retained Review Box is unavailable.');
+      }
       if (!info) {
         this.ready.delete(machine);
         this.ids.delete(machine);
@@ -165,7 +185,7 @@ export class BoxMachines implements MachineProvider {
       }
       if (info.status === 'paused') {
         note?.('Waking their cloud machine…');
-        await this.api().resume(id);
+        await api.resume(id);
       }
       this.setState(machine, 'ready');
       return id;
@@ -174,9 +194,13 @@ export class BoxMachines implements MachineProvider {
 
   private async bringUp(machine: string, note?: (text: string) => void, cli?: AgentCli, browser = false): Promise<string> {
     const api = this.api();
+    const retained = this.deps.retainedId?.(machine);
     let id = await this.boxId(machine);
     if (id) {
       const info = await api.get(id);
+      if (retained && (this.deps.api() !== api || info?.id !== id || !['paused', 'running', 'idle'].includes(info.status))) {
+        throw new Error('The retained Review Box is unavailable.');
+      }
       if (!info) {
         this.ids.delete(machine);
         id = null;
@@ -186,6 +210,7 @@ export class BoxMachines implements MachineProvider {
       }
     }
     if (!id) {
+      if (retained) throw new Error('The retained Review Box is missing.');
       this.setState(machine, 'creating');
       note?.('Creating their cloud machine (an Upstash Box)…');
       const office = this.deps.office();
@@ -281,11 +306,20 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
 
   async remove(machine: string): Promise<{ removed: boolean; patches: string[] }> {
     const api = this.deps.api();
+    if (this.deps.retainedId?.(machine)) return { removed: false, patches: [] };
     const id = api ? await this.boxId(machine) : null;
     if (!api || !id) return { removed: !!api, patches: [] }; // without the key it can't be deleted yet: the next sweep tries
+    return this.removeBox(api, { id, labels: boxLabels(this.deps.office(), machine) }, machine);
+  }
+
+  private async removeBox(api: BoxApi, box: Pick<BoxInfo, 'id' | 'labels'>, machine: string, orphan?: () => boolean): Promise<{ removed: boolean; patches: string[] }> {
+    const { id } = box;
+    const allowed = () => this.deps.api() === api && !this.deps.protects?.(box) && (!orphan || orphan());
+    if (!allowed()) return { removed: false, patches: [] };
     const patches: string[] = [];
     try {
       const info = await api.get(id);
+      if (!allowed()) return { removed: false, patches };
       if (info?.status === 'paused') await api.resume(id);
       if (info) {
         const repos = (await api.run(id, worktreesScript())).output.split('\n').map((l) => l.trim()).filter((l) => /^[\w.-]+\/[\w.-]+$/.test(l));
@@ -301,27 +335,42 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
       this.deps.log(`could not save the leftovers of cloud machine ${machine}: ${(err as Error).message}`);
       return { removed: false, patches };
     }
+    if (!allowed()) return { removed: false, patches };
     if (!await removeBoxVerified(api, id)) {
       this.deps.log(`Removal of cloud machine ${machine} is not confirmed; its Box may still exist.`);
       return { removed: false, patches };
     }
-    this.ids.delete(machine);
-    this.ready.delete(machine);
-    this.states.delete(machine);
+    if (this.ids.get(machine) === id) {
+      this.ids.delete(machine);
+      this.ready.delete(machine);
+      this.states.delete(machine);
+    }
     return { removed: true, patches };
   }
 
   async list(): Promise<string[]> {
+    return this.scanBoxes().then(boxes => boxes.map(({ machine }) => machine));
+  }
+
+  /** Sweep the exact observed Box, never a cached or replacement ID for the same machine. */
+  async sweepOrphans(active: (machine: string, id: string) => boolean, report: (result: { removed: boolean; patches: string[] }) => void): Promise<void> {
+    for (const { api, box, machine } of await this.scanBoxes()) {
+      const orphan = () => !active(machine, box.id);
+      if (orphan()) report(await this.removeBox(api, box, machine, orphan));
+    }
+  }
+
+  private async scanBoxes() {
     const api = this.deps.api();
     if (!api) return [];
     const office = this.deps.office();
-    const out: string[] = [];
-    for (const b of await api.list()) {
-      const m = b.status === 'deleted' ? null : machineOfBox(b, office);
-      if (!m) continue;
-      this.ids.set(m, b.id);
-      if (b.status === 'paused' && !this.states.has(m)) this.states.set(m, 'paused');
-      out.push(m);
+    const boxes = await api.list();
+    if (this.deps.api() !== api || this.deps.office() !== office) return [];
+    const out: { api: BoxApi; box: BoxInfo; machine: string }[] = [];
+    for (const box of boxes) {
+      const machine = box.status === 'deleted' ? null : machineOfBox(box, office);
+      if (!machine) continue;
+      out.push({ api, box, machine });
     }
     return out;
   }
@@ -426,21 +475,38 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
     await this.api().run(id, signOutScript(cli), { timeoutMs: 60_000 });
   }
 
-  /** Confirm the existing Box is paused before moving a Review worker. */
-  async pauseForReviewMove(machine: string, stillIdle: () => boolean): Promise<void> {
+  /** An existing, unambiguous Box in this office on the current connection. */
+  private async existingReviewBox(machine: string, expectedId?: string) {
     const api = this.api();
     const office = this.deps.office();
     const matches = (await api.list()).filter(box => box.status !== 'deleted' && machineOfBox(box, office) === machine);
-    if (matches.length !== 1) throw new Error('The Review worker must have exactly one identifiable Box.');
+    if (matches.length !== 1 || (expectedId && matches[0].id !== expectedId) ||
+        this.deps.api() !== api || this.deps.office() !== office) {
+      throw new Error('The Review Box could not be identified on the current account.');
+    }
     const { id } = matches[0];
+    return { api, id, office };
+  }
+
+  async verifyPausedReviewBox(machine: string, expectedId: string): Promise<void> {
+    const { api, id, office } = await this.existingReviewBox(machine, expectedId);
+    const info = await api.get(id);
+    if (info?.id !== id || info.status !== 'paused' || this.deps.api() !== api || this.deps.office() !== office) {
+      throw new Error('Could not confirm the same Review Box is paused.');
+    }
+  }
+
+  /** Pause the existing Box without running any commands in it. */
+  async pauseForReviewMove(machine: string, stillIdle: () => boolean): Promise<string> {
+    const expected = this.deps.retainedId?.(machine) ?? this.ids.get(machine);
+    const { api, id, office } = await this.existingReviewBox(machine, expected);
     const info = await api.get(id);
     if (!stillIdle() || this.deps.api() !== api || this.deps.office() !== office) throw new Error('The Box move was interrupted.');
-    if (info?.status === 'running' || info?.status === 'idle') await api.pause(id);
-    else if (info?.status !== 'paused') throw new Error('The Review Box is unavailable for pausing.');
-    if ((await api.get(id))?.status !== 'paused' || this.deps.api() !== api || this.deps.office() !== office) {
-      throw new Error('Could not confirm the Review Box is paused.');
-    }
+    if (info?.id !== id) throw new Error('The Review Box is unavailable for pausing.');
+    if (info.status === 'running' || info.status === 'idle') await api.pause(id);
+    await this.verifyPausedReviewBox(machine, id);
     this.setState(machine, 'paused');
+    return id;
   }
 
   /** Automatic pause for an idle cloud agent. */

@@ -38,6 +38,7 @@ export const machineName = (agentId: string) => agentId.replace(/[^a-z0-9]/gi, '
 export interface LocalMachineProvider extends MachineProvider {
   prepareReviewDesk(machine: string, fullName: string, branch: string, stillPreparing: () => boolean): Promise<{ cwd: string; commit: string }>;
   verifyReviewDesk(machine: string, fullName: string, branch: string, commit: string): Promise<void>;
+  releaseReviewDesk(machine: string, fullName: string, port: number, stillPreparing?: () => boolean): Promise<void>;
 }
 
 export function localMachines(keep: () => OfficeProcesses): LocalMachineProvider {
@@ -46,6 +47,7 @@ export function localMachines(keep: () => OfficeProcesses): LocalMachineProvider
     prepareDesk: (machine, fullName, base, branch, note) => workspace.prepareMachineDesk(machine, fullName, base, branch, note),
     prepareReviewDesk: workspace.prepareMachineReviewDesk,
     verifyReviewDesk: workspace.verifyMachineReviewDesk,
+    releaseReviewDesk: (machine, fullName, port, stillPreparing) => workspace.releaseMachineReviewDesk(machine, fullName, port, keep(), stillPreparing),
     env: (machine) => {
       const tmp = workspace.machineTmp(machine);
       fs.mkdirSync(tmp, { recursive: true });

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import * as exec from './exec.ts';
-import { MACHINES_DIR, machineDesk, prepareMachineDesk, prepareMachineReviewDesk, setLocalPath, verifyMachineReviewDesk } from './workspace.ts';
+import { MACHINES_DIR, machineDesk, prepareMachineDesk, prepareMachineReviewDesk, releaseMachineReviewDesk, setLocalPath, verifyMachineReviewDesk } from './workspace.ts';
 
 const repo = 'test/local-review';
 let source: { root: string; main: string; commit: string; localCommit: string };
@@ -183,6 +183,10 @@ it.each(['unpopulated', 'populated', 'initializing', 'missing-link'])('preserves
     expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
     await expect(verifyMachineReviewDesk(f.machine, repo, 'swarm/profile-external', source.commit))
       .rejects.toThrow('no verifiable app registration or ownership');
+    const processLookup = vi.spyOn(exec, 'run').mockResolvedValue('');
+    await expect(releaseMachineReviewDesk(f.machine, repo, 0, { pids: [], markers: [] }))
+      .rejects.toThrow('no verifiable app registration or ownership');
+    expect(processLookup).not.toHaveBeenCalled();
   }
 });
 
@@ -192,6 +196,12 @@ it('converts an app-created Generic desk and keeps its files and branch', { time
   await prepareMachineDesk(f.machine, repo, { defaultBranch: 'main' }, generic);
   const file = path.join(f.cwd, 'stay.cache');
   await fs.writeFile(file, 'kept on conversion');
+  const processLookup = vi.spyOn(exec, 'run').mockResolvedValue('');
+  await releaseMachineReviewDesk(f.machine, repo, 0, { pids: [], markers: [] }, () => false);
+  expect(processLookup).not.toHaveBeenCalled();
+  await releaseMachineReviewDesk(f.machine, repo, 0, { pids: [], markers: [] });
+  expect(processLookup).toHaveBeenCalled();
+  processLookup.mockRestore();
   expect(await f.prep()).toEqual({ cwd: f.cwd, commit: source.commit });
   expect(await f.g(['rev-parse', generic])).toBe(source.localCommit);
   expect(await fs.readFile(file, 'utf8')).toBe('kept on conversion');

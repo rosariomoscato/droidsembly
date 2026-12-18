@@ -28,6 +28,10 @@ Moving an idle cloud Review worker to this computer pauses their existing Box
 and retains it with its files. The next Review uses the local desk. The paused
 Box stays under your account, counts toward your Box limit and may incur storage
 charges. The office excludes retained Boxes from orphan cleanup.
+Moving the worker back to the cloud requires that exact paused Box on the
+connected account. A missing Box or a replacement with the same labels leaves
+the worker on this computer. Older records with no Box ID stay excluded from
+cleanup pending inspection and cannot be used to reconnect the worker.
 Switch Vercel workers back to Generic before moving them to the local computer.
 
 Review and Deploy workers do not take automatic issues, PR QA or fixes; direct

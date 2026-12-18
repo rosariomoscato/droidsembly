@@ -881,6 +881,7 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
         return { cwd, commit: 'a'.repeat(40) };
       },
       verifyReviewDesk: async () => undefined,
+      releaseReviewDesk: async () => undefined,
       env: () => ({}),
       release: async () => undefined,
       trimDesk: (_machine, _fullName, stillIdle) => fakeTrim(stillIdle),

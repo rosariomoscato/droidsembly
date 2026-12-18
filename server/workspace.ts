@@ -1075,6 +1075,20 @@ export function verifyMachineReviewDesk(machine: string, fullName: string, branc
   });
 }
 
+/** A missing or still-initializing desk has never hosted a Review session to release. */
+export function releaseMachineReviewDesk(machine: string, fullName: string, port: number, keep: OfficeProcesses, stillPreparing: () => boolean = () => true): Promise<void> {
+  return withRepoLock(machineLock(machine, fullName), async () => {
+    if (!stillPreparing()) return;
+    const cwd = machineDesk(machine, fullName);
+    const stat = await lstatIfPresent(cwd);
+    if (!stat || (stat.isDirectory() && !(await fs.readdir(cwd)).length)) return;
+    const clone = machineClone(machine, fullName);
+    const gitDir = await reviewDeskGitDir(clone, cwd);
+    if (await reviewOwnership(clone, gitDir) || !stillPreparing()) return;
+    await releaseDirs([cwd], port, keep);
+  });
+}
+
 /** trimDesk for an agent's worktree on its machine. */
 export function trimMachineDesk(machine: string, fullName: string, stillIdle: () => boolean = () => true): Promise<DeskTrim | null> {
   return trimWorktree(machineDesk(machine, fullName), path.join(machineDir(machine), 'trash'), repoFolder(fullName), machineLock(machine, fullName), stillIdle);
