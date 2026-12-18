@@ -50,7 +50,8 @@ It ships on npm as `cubefarm` (`npx cubefarm`); it used to be called Office Swar
 CI (`.github/workflows/ci.yml`): Node 24, `npm ci` → `typecheck` → `test` → `build` → package smoke test, for every PR
 and push to `main`, with a throwaway `SWARM_HOME` and `SWARM_PORT=0`, on `ubuntu-latest` always and on `windows-latest`
 and `macos-latest` unless a PR touches nothing OS-sensitive (only `client/`, `e2e/`, docs: they show as skipped).
-e2e is not part of CI. Locally, `typecheck`, `test` and `build` must pass before you open a PR. Don't run `test:e2e`
+e2e is not part of CI. Before opening a PR, `typecheck`, `test` and `build` must pass locally unless the
+[maintainer-authorized fallback for drafts to `dev`](docs/BRANCH_WORKFLOW.md#english-hosted-pre-draft-validation) applies. Don't run `test:e2e`
 unless an issue asks for it. If your change shows up in the office, boot your own demo office, check it in a real
 browser with the Playwright tools, and put screenshots in the PR. `.github/workflows/release.yml` publishes to npm when the manager runs it from GitHub's Actions tab or pushes a
 `v*` tag (npm trusted publishing, tied to that file name); never publish or tag releases yourself.
@@ -220,6 +221,8 @@ Client (`client/`, Vite root; React 19, R3F, drei, zustand):
 - One issue per PR, `Closes #<n>` in the body. Keep the diff small and on-topic.
 - Many PRs merge in parallel and auto-merge sends conflicts back: don't reformat, reorder or rename code you aren't
   changing, and don't touch unrelated files.
-- Before opening it: `typecheck`, `test` and `build`. `test:e2e` only when an issue asks for it; CI doesn't run it.
+- Before opening it: `typecheck`, `test` and `build` must pass locally unless the
+  [maintainer-authorized fallback for drafts to `dev`](docs/BRANCH_WORKFLOW.md#english-hosted-pre-draft-validation) applies.
+  `test:e2e` only when an issue asks for it; CI doesn't run it.
 - Say how you verified it and list your assumptions. UI changes get screenshots from the demo office.
 - Never push to `main`, never force-push, never merge your own PR.
