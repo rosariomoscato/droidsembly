@@ -106,20 +106,67 @@ describe('manual local review', () => {
     expect(sessions).not.toHaveBeenCalled();
   });
 
-  it('keeps the Box on a refused Review transfer and retains the Generic path', async () => {
+  it('keeps the Vercel restriction and the existing Generic move', async () => {
     const { swarm, worker, agent } = await office();
     const remove = vi.spyOn(swarm['boxMachines'], 'remove').mockResolvedValue({ removed: true, patches: [] });
     swarm.updateAgent(worker.id, { profile: 'vercel' });
     expect(() => swarm.updateAgent(worker.id, { host: 'local' })).toThrow('Switch to Generic');
     expect(() => swarm.updateAgent(worker.id, { host: 'local', profile: 'generic' })).toThrow('separately');
-    swarm.updateAgent(worker.id, { profile: 'review' });
-    expect(() => swarm.updateAgent(worker.id, { host: 'local', name: 'Changed' })).toThrow('a complete, safe transfer cannot be verified');
-    expect(agent()).toMatchObject({ host: 'box', profile: 'review', task: null, status: 'idle', name: worker.name });
-    expect(remove).not.toHaveBeenCalled();
     swarm.updateAgent(worker.id, { profile: 'generic' });
     swarm.updateAgent(worker.id, { host: 'local' });
     expect(agent()).toMatchObject({ host: 'local', profile: 'generic', task: null });
     expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves an idle Review only after pausing its same Box and retains it across restart and cleanup', async () => {
+    const { backend, swarm, worker, agent } = await office();
+    const machine = swarm['agent'](worker.id).machine!;
+    const id = (await swarm['boxMachines'].boxId(machine))!;
+    const api = swarm.cloud.boxApi()!;
+    const pauseBox = api.pause.bind(api);
+    let finishPause!: () => void;
+    const pending = new Promise<void>(resolve => { finishPause = resolve; });
+    const pause = vi.spyOn(api, 'pause').mockImplementationOnce(async box => {
+      await pending;
+      await pauseBox(box);
+    });
+    const remove = vi.spyOn(api, 'remove');
+    const run = vi.spyOn(api, 'run');
+    const moving = swarm.updateAgent(worker.id, { host: 'local' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pause).toHaveBeenCalledWith(id);
+    expect(agent()).toMatchObject({ host: 'box', profile: 'review', status: 'idle' });
+    expect(() => swarm.updateAgent(worker.id, { profile: 'generic' })).toThrow('host move');
+    expect(() => swarm.startProfile(worker.id, { instructions: 'Review the app' })).toThrow('cleanup');
+    expect(() => swarm.fireAgent(worker.id)).toThrow('host move');
+    finishPause();
+    await moving;
+    expect(agent()).toMatchObject({ host: 'local', profile: 'review', status: 'idle' });
+    expect(await api.get(id)).toMatchObject({ id, status: 'paused' });
+    expect(run).not.toHaveBeenCalled();
+    await swarm['writeState']();
+    const restored = new Swarm(backend);
+    const startup = restored.init();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await startup;
+    await restored['sweepMachines']();
+    await restored.deleteCloudOrphans();
+    expect(remove).not.toHaveBeenCalledWith(id);
+    expect(await api.get(id)).toMatchObject({ id, status: 'paused' });
+    expect(restored.snapshot().agents.find(a => a.id === worker.id)).toMatchObject({ host: 'local', profile: 'review' });
+    await restored.shutdown();
+  });
+
+  it.each(['rejected', 'unconfirmed'])('keeps host and profile on a %s Box pause', async mode => {
+    const { swarm, worker, agent } = await office();
+    const api = swarm.cloud.boxApi()!;
+    const remove = vi.spyOn(api, 'remove');
+    const pause = vi.spyOn(api, 'pause');
+    if (mode === 'rejected') pause.mockRejectedValueOnce(new Error('synthetic provider failure'));
+    else pause.mockResolvedValueOnce(undefined);
+    await expect(swarm.updateAgent(worker.id, { host: 'local' })).rejects.toThrow('could not be confirmed');
+    expect(agent()).toMatchObject({ host: 'box', profile: 'review', status: 'idle' });
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it('does not launch a local Review when stopped during its final checkout verification', async () => {

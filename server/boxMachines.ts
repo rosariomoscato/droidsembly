@@ -426,7 +426,24 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
     await this.api().run(id, signOutScript(cli), { timeoutMs: 60_000 });
   }
 
-  /** Pause a machine's Box (an idle cloud agent); it wakes for their next task. */
+  /** Confirm the existing Box is paused before moving a Review worker. */
+  async pauseForReviewMove(machine: string, stillIdle: () => boolean): Promise<void> {
+    const api = this.api();
+    const office = this.deps.office();
+    const matches = (await api.list()).filter(box => box.status !== 'deleted' && machineOfBox(box, office) === machine);
+    if (matches.length !== 1) throw new Error('The Review worker must have exactly one identifiable Box.');
+    const { id } = matches[0];
+    const info = await api.get(id);
+    if (!stillIdle() || this.deps.api() !== api || this.deps.office() !== office) throw new Error('The Box move was interrupted.');
+    if (info?.status === 'running' || info?.status === 'idle') await api.pause(id);
+    else if (info?.status !== 'paused') throw new Error('The Review Box is unavailable for pausing.');
+    if ((await api.get(id))?.status !== 'paused' || this.deps.api() !== api || this.deps.office() !== office) {
+      throw new Error('Could not confirm the Review Box is paused.');
+    }
+    this.setState(machine, 'paused');
+  }
+
+  /** Automatic pause for an idle cloud agent. */
   pause(machine: string, stillIdle: () => boolean = () => true): Promise<void> {
     const previous = this.pausing.get(machine);
     if (previous) return previous;

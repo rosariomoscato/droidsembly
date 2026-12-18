@@ -231,6 +231,7 @@ interface HeldIssue {
 
 interface Persisted {
   agentDefaultsVersion: 1;
+  retainedReviewMachines?: string[];
   aiUsage?: AiUsageObservation[];
   aiResources?: Record<string, { resource: AiResource; configuredModel: string; host?: string; at: number }>;
   aiQuotas?: Record<string, QuotaWindow>;
@@ -573,6 +574,7 @@ export class Swarm {
   private boxMachines: BoxMachines;
   private finishingAgents = new Map<string, number>();
   private pausingAgents = new Set<string>();
+  private movingReviewAgents = new Set<string>();
   /** Cloud agents waiting for a sign-in in their terminal (holdForSignIn), by agent id. */
   private signIns = new Map<string, SignIn>();
   private toldStuck = new Set<string>(); // `${agentId}:${endedAt}`: agents in an error the manager was notified about
@@ -620,7 +622,10 @@ export class Swarm {
       boxes: (key) => backend.cloud.boxes(key),
       ghToken: () => backend.cloud.ghToken(),
       office: () => this.state.officeId,
-      machines: () => new Set(this.state.agents.filter((a) => a.host === 'box' && a.machine).map((a) => a.machine!)),
+      machines: () => new Set([
+        ...(this.state.retainedReviewMachines ?? []),
+        ...this.state.agents.filter(a => a.host === 'box' && a.machine).map(a => a.machine!),
+      ]),
       changed: (cloud) => this.broadcast({ type: 'cloud', cloud }),
       log: (line) => console.warn(line),
     });
@@ -680,6 +685,7 @@ export class Swarm {
       legacyDefaults = loaded.agentDefaultsVersion !== 1;
       this.state = {
         agentDefaultsVersion: 1,
+        retainedReviewMachines: Array.isArray(loaded.retainedReviewMachines) ? loaded.retainedReviewMachines.filter(m => typeof m === 'string') : [],
         // Missing legacy defaults meant Claude; do not inherit the new-office proposal.
         settings: { ...this.state.settings, defaultCli: 'claude', defaultModel: DEFAULT_MODEL, ...loaded.settings },
         repos: (loaded.repos ?? []).map((r) => ({
@@ -1421,6 +1427,7 @@ export class Swarm {
 
   /** Remove a machine, saying where its unpushed work went; one still in use is tried again by sweepMachines. */
   private async removeMachine(machine: string, name: string | null, host: MachineHost = 'local') {
+    if (host === 'box' && this.state.retainedReviewMachines?.includes(machine)) return;
     const r = await this.machinesFor({ host }).remove(machine).catch(() => ({ removed: false, patches: [] as string[] }));
     if (r.patches.length) this.postMessage('office', `🧳 ${name ?? 'A former agent'} left work that was on no GitHub branch: saved in ${path.dirname(r.patches[0])}.`);
     if (host === 'box' && r.removed) void this.cloud.count().catch(() => undefined);
@@ -1451,7 +1458,7 @@ export class Swarm {
     const machine = a.machine;
     const idle = () => this.state.agents.includes(a) && a.host === 'box' && a.machine === machine &&
       ((a.status === 'idle' && !a.task) || a.status === 'done') &&
-      !this.finishingAgents.has(a.id) && !a.boxCli && !a.needsSignIn && this.openCodeAuthRun?.agentId !== a.id;
+      !this.finishingAgents.has(a.id) && !this.movingReviewAgents.has(a.id) && !a.boxCli && !a.needsSignIn && this.openCodeAuthRun?.agentId !== a.id;
     if (!machine || !idle() || this.pausingAgents.has(a.id)) return;
     this.pausingAgents.add(a.id);
     void this.boxMachines.pause(machine, idle).catch(() => {
@@ -1470,6 +1477,7 @@ export class Swarm {
   private openCodeAuthRun: { agentId: string; run: BoxSignIn | null } | null = null;
 
   async openCodeConnections(id: string): Promise<OpenCodeConnections> {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(id);
     if ((a.cli || (a.role === 'ceo' ? DEFAULT_CEO_CLI : this.state.settings.defaultCli)) !== 'opencode') throw new HttpError(409, 'Choose OpenCode first.');
     if (a.host === 'box' && a.role !== 'ceo') {
@@ -1483,6 +1491,7 @@ export class Swarm {
   }
 
   async configureOpenCode(id: string, input: unknown, expectedScope: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(id);
     // Account activation is host-wide. Do not race work, another login, or an existing terminal.
     const replaceable = () => {
@@ -1791,6 +1800,7 @@ export class Swarm {
 
   disconnectRepo(id: string) {
     const repo = this.repo(id);
+    if (this.state.agents.some(a => a.repoId === id && this.movingReviewAgents.has(a.id))) throw new HttpError(409, 'Wait for the Review host move before disconnecting.');
     if (this.planPublications.has(id)) throw new HttpError(409, 'Pause publication and wait for the in-flight action before disconnecting.');
     this.state.ceo.queue = this.state.ceo.queue.filter((j) => j.repoId !== id);
     for (const r of this.state.requests.filter((x) => x.repoId === id && x.status === 'pending')) {
@@ -2583,13 +2593,49 @@ export class Swarm {
     if (a.task || BUSY.includes(a.status)) throw new HttpError(409, `${a.name} is on a task: move them once it's done.`);
     const rt = this.agentRt.get(a.id);
     if (rt?.session || rt?.pendingBoxStart || this.issuePreparations.has(a.id) || this.finishingAgents.has(a.id) || this.dropping.has(a.id)) throw new HttpError(409, 'Wait for the current work and cleanup to finish before moving this worker.');
-    if (a.host === 'box' && to === 'local' && a.profile === 'review') {
-      throw new HttpError(409, 'This Review worker stays on its Box because a complete, safe transfer cannot be verified. Create a separate local Review worker to keep the Box and its files.');
-    }
+    if (a.host === 'box' && to === 'local' && a.profile === 'review') return this.moveReviewToLocal(a);
     const host = this.hostFor(to, a.cli || this.state.settings.defaultCli, true, a);
     const from = a.host ?? 'local';
     this.agentRt.get(a.id)?.terminal?.releaseIdle?.(); // a CLI still waiting at its prompt stays where it was
     if (a.machine) void this.removeMachine(a.machine, a.name, from);
+    this.finishAgentMove(a, host);
+  }
+
+  private async moveReviewToLocal(a: PersistedAgent) {
+    const machine = a.machine;
+    const cli = a.cli || this.state.settings.defaultCli;
+    const api = this.cloud.boxApi();
+    const repo = this.repo(a.repoId);
+    if ((a.cli || cli === 'opencode') && !this.cliReady(cli)) throw new HttpError(409, `${cliLabel(cli)} isn't installed on this computer.`);
+    const idle = () => !this.stopping && this.state.agents.includes(a) && a.host === 'box' &&
+      a.machine === machine && a.profile === 'review' && a.status === 'idle' && !a.task && !a.boxCli &&
+      this.cloud.boxApi() === api && compatibleHost(repo.appStarter, 'local') &&
+      !this.agentRt.get(a.id)?.terminal?.live && !this.signIns.get(a.id)?.run && !this.signIns.get(a.id)?.starting &&
+      this.openCodeAuthRun?.agentId !== a.id && !this.pausingAgents.has(a.id) &&
+      !!machine && !['creating', 'setting-up'].includes(this.boxMachines.stateOf(machine));
+    if (!machine || !idle()) throw new HttpError(409, 'Wait for the Review worker and its Box terminal to be idle before moving.');
+    this.movingReviewAgents.add(a.id);
+    this.issuePreparations.add(a.id);
+    try {
+      await this.boxMachines.pauseForReviewMove(machine, idle);
+      if (!idle()) throw new Error('Move interrupted');
+      const retained = this.state.retainedReviewMachines ??= [];
+      if (!retained.includes(machine)) retained.push(machine);
+      await this.writeState();
+      if (!idle()) throw new Error('Move interrupted');
+      this.finishAgentMove(a, 'local');
+      this.appendLog(a, [{ kind: 'system', text: 'The previous Box is paused and retained with its files.' }]);
+      this.save();
+      this.emitAgent(a);
+    } catch {
+      throw new HttpError(409, 'The Review move could not be confirmed. The worker stays assigned to its Box. Check its pause status before retrying.');
+    } finally {
+      this.issuePreparations.delete(a.id);
+      this.movingReviewAgents.delete(a.id);
+    }
+  }
+
+  private finishAgentMove(a: PersistedAgent, host: MachineHost) {
     if (host === 'box') a.host = 'box';
     else delete a.host;
     a.boxCli = null;
@@ -2680,6 +2726,7 @@ export class Swarm {
 
   /** Explicit post-auth check for a held-free OpenCode Box: metadata only, never provisions or releases a task. */
   async refreshOpenCodeSignIn(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a=this.agent(id);
     if(a.host!=='box'||(a.cli||this.state.settings.defaultCli)!=='opencode'||BUSY.includes(a.status)||this.signIns.get(id)?.held)throw new HttpError(409,'Stop held work before verifying this OpenCode connection.');
     const machine=this.machineOf(a);
@@ -2691,6 +2738,7 @@ export class Swarm {
 
   /** Detailed OAuth-only smoke-gate probe; never provisions a Box or releases held work. */
   async inspectOpenCodeSignIn(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a=this.agent(id);
     if(a.host!=='box'||(a.cli||this.state.settings.defaultCli)!=='opencode'||BUSY.includes(a.status)||this.signIns.get(id)?.held)throw new HttpError(409,'Stop held work before verifying this OpenCode connection.');
     const machine=this.machineOf(a);
@@ -2759,6 +2807,7 @@ export class Swarm {
 
   /** Start the CLI's own sign-in in their terminal, unless it's running already. */
   private async startSignIn(a: PersistedAgent) {
+    if (this.movingReviewAgents.has(a.id)) return;
     if (this.backend.cloud.automaticSignIn === false) return;
     if (this.configuringOpenCode) return;
     const cli = a.cli || this.state.settings.defaultCli;
@@ -2834,7 +2883,7 @@ export class Swarm {
    */
   private async checkSignIn(a: PersistedAgent, fresh = false) {
     const cli = a.cli || this.state.settings.defaultCli;
-    if (a.host !== 'box' || a.role === 'ceo' || !this.cloud.boxApi()) return;
+    if (a.host !== 'box' || a.role === 'ceo' || this.movingReviewAgents.has(a.id) || !this.cloud.boxApi()) return;
     if (fresh) {
       const s = this.signIns.get(a.id);
       s?.run?.stop();
@@ -2845,14 +2894,16 @@ export class Swarm {
       return;
     }
     const creds = await this.cloud.credentials(cli).catch(() => null);
+    if (this.movingReviewAgents.has(a.id) || a.host !== 'box') return;
     const ok = !creds ? null : creds.ownLogin ? await this.boxSignedIn(a, cli).catch(() => null) : true;
-    if (!this.state.agents.includes(a) || a.host !== 'box') return;
+    if (!this.state.agents.includes(a) || a.host !== 'box' || this.movingReviewAgents.has(a.id)) return;
     if (ok === true) this.signedIn(a);
     else if (ok === false) this.holdForSignIn(a, cli, null);
   }
 
   /** POST /api/agents/:id/sign-in: start a cloud agent's sign-in (over) in their terminal: it ended, went stale or never started. */
   signIn(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     if (this.configuringOpenCode) throw new HttpError(409, 'Finish OpenCode authentication in the terminal first.');
     const a = this.agent(id);
     if (a.host !== 'box') throw new HttpError(409, `${a.name} works on this computer: their coding agent signs in there.`);
@@ -2913,6 +2964,7 @@ export class Swarm {
   }
 
   updateAgent(id: string, patch: { name?: string; model?: string; effort?: string; cli?: string; host?: string; profile?: string; look?: string; color?: string; hair?: string; style?: unknown }) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     if (this.openCodeAuthRun?.agentId === id && (patch.host !== undefined || patch.cli !== undefined)) throw new HttpError(409, 'Finish or stop OpenCode authentication before changing the host or coding agent.');
     const a = this.agent(id);
     if (patch.profile !== undefined) {
@@ -2923,7 +2975,13 @@ export class Swarm {
       if (!supportsWorkerProfile(a.host, patch.profile)) throw new HttpError(400, 'This profile requires an Upstash Box.');
     }
     if (a.task === 'profile' && (patch.cli !== undefined || patch.model !== undefined || patch.effort !== undefined || patch.host !== undefined)) throw new HttpError(409, 'Clear the profile task before changing its execution settings; deployment plans must be prepared again.');
-    if (patch.host !== undefined && a.role !== 'ceo' && (patch.host === 'box' || patch.host === 'local')) this.moveAgent(a, patch.host);
+    if (patch.host !== undefined && a.role !== 'ceo' && (patch.host === 'box' || patch.host === 'local')) {
+      if (a.host === 'box' && a.profile === 'review' && patch.host === 'local') {
+        if (Object.keys(patch).length > 1) throw new HttpError(400, 'Move the Review worker separately from other settings changes.');
+        return this.moveAgent(a, patch.host);
+      }
+      this.moveAgent(a, patch.host);
+    }
     if (patch.profile !== undefined) {
       a.profile = patch.profile as WorkerProfile;
       delete a.profileRun;
@@ -2961,6 +3019,7 @@ export class Swarm {
   }
 
   fireAgent(id: string, force = false) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(id);
     if (a.role === 'ceo') throw new HttpError(409, `${a.name} runs the company and can't be let go.`);
     if (!force && this.state.agents.filter((x) => x.repoId === a.repoId).length <= 1) {
@@ -3337,6 +3396,7 @@ export class Swarm {
 
   /** A browser opened an agent's terminal (/ws/term?agent=<id>). */
   attachTerminal(agentId: string, ws: WebSocket) {
+    if (this.movingReviewAgents.has(agentId)) return ws.close(4409, 'Wait for the Review host move to finish.');
     const a = this.state.agents.find((x) => x.id === agentId);
     // Opening the terminal of a cloud agent who waits for a sign-in (at their desk, or 🔑 Sign in) starts one if none runs.
     if (a?.needsSignIn && a.host === 'box') {
