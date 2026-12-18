@@ -57,7 +57,9 @@ export function WorkerProfileTask({ agent }: { agent: ProfileAgent }) {
   const start = async () => {
     const ok = await confirmDialog({
       title: t(agent.profile === 'review' ? 'Start application review?' : 'Start Vercel preflight?'),
-      body: t('This wakes the Box and starts AI work, which may consume quota. It prepares a worktree from the remote default branch, without installing dependencies or running project scripts. Preflight does not authorize deployment. Starting again replaces the current report.'),
+      body: t(agent.host === 'box'
+        ? 'This wakes the Box and starts AI work, which may consume quota. It prepares a worktree from the remote default branch, without installing dependencies or running project scripts. Preflight does not authorize deployment. Starting again replaces the current report.'
+        : 'This starts AI work on this computer, which may consume quota. It prepares the agent’s worktree from the remote default branch, without installing dependencies or running project scripts. Starting again replaces the current report.'),
       confirm: t('Start profile task'),
     });
     if (ok) await run(() => api.startProfile(agent.id, draft));

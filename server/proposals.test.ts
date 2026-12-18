@@ -32,14 +32,15 @@ describe('team changes waiting for the manager', () => {
     expect(swarm.snapshot().messages.filter((m) => m.from === 'ceo' && m.requestId).length).toBe(2);
     expect(team()).toHaveLength(3); // nobody joins before the manager says so
 
-    swarm.approveRequest(hires[0].id, { note: 'Start with the keyboard shortcuts', cli: 'codex', model: 'gpt-6', effort: 'high' });
+    expect(() => swarm.approveRequest(hires[0].id, { host: 'local', profile: 'vercel' })).toThrow('require an Upstash Box');
+    swarm.approveRequest(hires[0].id, { note: 'Start with the keyboard shortcuts', cli: 'codex', model: 'gpt-6', effort: 'high', host: 'local', profile: 'review' });
     swarm.rejectRequest(hires[1].id, 'Not this quarter');
     const after = swarm.snapshot();
     const hired = after.requests.find((r) => r.id === hires[0].id)!;
     expect(hired).toMatchObject({ status: 'approved', note: 'Start with the keyboard shortcuts', decidedBy: 'manager', cli: 'codex', model: 'gpt-6', effort: 'high' });
     // the same id as the request, so the candidate in the lobby and the new agent at their desk look alike
     expect(hired.agentId).toBe(hired.id);
-    expect(after.agents.find((a) => a.id === hired.agentId)).toMatchObject({ role: 'agent', cli: 'codex', model: 'gpt-6', effort: 'high', color: hired.color, look: hired.look, desk: 3 });
+    expect(after.agents.find((a) => a.id === hired.agentId)).toMatchObject({ role: 'agent', cli: 'codex', model: 'gpt-6', effort: 'high', host: 'local', profile: 'review', color: hired.color, look: hired.look, desk: 3 });
     expect(after.requests.find((r) => r.id === hires[1].id)).toMatchObject({ status: 'rejected', note: 'Not this quarter' });
     expect(after.messages.some((m) => m.from === 'office' && m.text.includes('Start with the keyboard shortcuts'))).toBe(true);
   });

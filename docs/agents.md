@@ -38,6 +38,12 @@ The inventory is read from OpenCode V2 without AI generation. Only selection met
 
 ## Manual read-only analysis
 
+For a structured, defensive application review instead, choose **Application
+review** under **Work profile** in Team, hiring approval or an idle worker's
+Setup. It is available on **This computer** and **Upstash Box**. Open the
+worker's terminal and use **Start profile task**. See [Worker
+profiles](CLOUD_WORKER_PROFILES.md) for preparation, reporting and host moves.
+
 Open a team member's terminal panel, expand **Start read-only analysis**, enter a question, then press **Start analysis**. The checkout must be ready. This local-only task needs no GitHub issue, creates no development worktree, installs no dependencies, and has no missing-PR retry, QA handoff or automatic follow-up. The agent's instructions require file-reading/search tools only: no file changes, shell commands, tests, commits, pushes, issues or PRs. As with other workflows, these are instructions, not an enforced sandbox.
 
 After completion, the agent remains reserved for manual analysis follow-ups; **Send** resumes the analysis conversation. **Clear desk** returns them to the regular scheduler, and an explicit issue assignment starts normal development. A stopped analysis does not restart itself after an office restart; an already-running terminal can be reattached without a new prompt. Analysis is not available on cloud machines yet.

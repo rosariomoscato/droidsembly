@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HOME_DIR, WORKSPACE_ROOT } from './config.ts';
@@ -371,7 +372,7 @@ export function prepareDesk(fullName: string, base: DeskBase, agentSlug: string,
  * Put the worktree `wt` of the clone `main` on `branch` at the default branch or a PR's head (fetched first), reusing
  * it in place when it's there. Callers hold the clone's lock.
  */
-async function setUpWorktree(main: string, wt: string, fullName: string, base: DeskBase, branch: string, note?: (text: string) => void): Promise<string> {
+async function setUpWorktree(main: string, wt: string, fullName: string, base: DeskBase, branch: string, note?: (text: string) => void, onCreated?: () => Promise<void>): Promise<string> {
   if (base.preserve) {
     if (base.pr) throw new Error('Preserving an interrupted desk is only supported for issues.');
     return resumeDesk(main, wt, branch, `origin/${base.defaultBranch}`);
@@ -435,6 +436,7 @@ async function setUpWorktree(main: string, wt: string, fullName: string, base: D
   await git(['worktree', 'prune'], { cwd: main });
   await fs.mkdir(path.dirname(wt), { recursive: true });
   await git(['worktree', 'add', ...(local ? ['-B', local] : ['--detach']), wt, ref], { cwd: main });
+  await onCreated?.();
   return wt;
 }
 
@@ -865,10 +867,22 @@ const machineLock = (machine: string, fullName: string) => `machine:${machine}:$
  * The machine's own clone, made the first time from the same origin as the floor's checkout, borrowing that
  * checkout's objects so it's quick but sharing nothing afterwards.
  */
-async function ensureMachineClone(machine: string, fullName: string): Promise<string> {
+async function ensureMachineClone(machine: string, fullName: string, preserve = false): Promise<string> {
   const clone = machineClone(machine, fullName);
-  if (await exists(path.join(clone, '.git'))) return clone;
-  await removeDir(clone).catch(() => undefined); // a clone that died half-way
+  if (preserve) {
+    const stat = await lstatIfPresent(clone);
+    if (stat) {
+      if (!stat.isDirectory() || !(await lstatIfPresent(path.join(clone, '.git')))?.isDirectory()) {
+        throw new Error('The machine clone folder is not the expected clone; its files were left untouched.');
+      }
+      const origin = (cwd: string) => git(['remote', 'get-url', 'origin'], { cwd });
+      if (await origin(clone) !== await origin(mainDir(fullName))) throw new Error('The machine clone points to another origin; its files were left untouched.');
+      return clone;
+    }
+  } else {
+    if (await exists(path.join(clone, '.git'))) return clone;
+    await removeDir(clone).catch(() => undefined); // a clone that died half-way
+  }
   await fs.mkdir(path.dirname(clone), { recursive: true });
   const main = mainDir(fullName);
   const origin = (await exists(path.join(main, '.git'))) ? await git(['remote', 'get-url', 'origin'], { cwd: main }).catch(() => '') : '';
@@ -880,7 +894,213 @@ async function ensureMachineClone(machine: string, fullName: string): Promise<st
 
 /** Set an agent's worktree up for a task on its machine: its clone is made the first time, then as prepareDesk. */
 export function prepareMachineDesk(machine: string, fullName: string, base: DeskBase, branch: string, note?: (text: string) => void): Promise<string> {
-  return withRepoLock(machineLock(machine, fullName), async () => setUpWorktree(await ensureMachineClone(machine, fullName), machineDesk(machine, fullName), fullName, base, branch, note));
+  return withRepoLock(machineLock(machine, fullName), async () => {
+    const clone = await ensureMachineClone(machine, fullName);
+    const cwd = machineDesk(machine, fullName);
+    return setUpWorktree(clone, cwd, fullName, base, branch, note, async () => {
+      try {
+        await fs.writeFile(deskOwner(await reviewDeskGitDir(clone, cwd)), await ensureDeskKey(clone), { flag: 'wx' });
+      } catch {
+        note?.('Could not record desk ownership for future local Review tasks.');
+      }
+    });
+  });
+}
+
+function lstatIfPresent(dir: string) {
+  return fs.lstat(dir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
+  });
+}
+
+/** Normalize aliases even when the last part of a registered worktree path is missing. */
+async function reviewWorktreePath(dir: string): Promise<string> {
+  try {
+    return await fs.realpath(dir);
+  } catch (err) {
+    const parent = path.dirname(dir);
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || parent === dir) throw err;
+    return path.join(await reviewWorktreePath(parent), path.basename(dir));
+  }
+}
+
+async function reviewDeskGitDir(clone: string, cwd: string) {
+  if (!(await lstatIfPresent(cwd))?.isDirectory() || !(await lstatIfPresent(path.join(cwd, '.git')))?.isFile()) {
+    throw new Error('The local review desk is missing or is not a worktree; its files were left untouched.');
+  }
+  const [root, common, gitDir] = (await git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir'], { cwd })).split(/\r?\n/);
+  if (!samePath(await fs.realpath(root), await fs.realpath(cwd)) ||
+      !samePath(await fs.realpath(common), await fs.realpath(path.join(clone, '.git'))) ||
+      !samePath(await fs.realpath(path.resolve(gitDir, (await fs.readFile(path.join(gitDir, 'gitdir'), 'utf8')).trimEnd())), await fs.realpath(path.join(cwd, '.git')))) {
+    throw new Error('The existing desk belongs to another checkout; its files were left untouched.');
+  }
+  return gitDir;
+}
+
+async function cleanReviewDesk(cwd: string, gitDir: string) {
+  const entries = await fs.readdir(gitDir);
+  if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_START'].some(marker => entries.includes(marker))) {
+    throw new Error('Finish the Git operation at this desk before starting a review.');
+  }
+  const lines = (await git(['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], { cwd })).split(/\r?\n/);
+  if (lines.some(line => !line.startsWith('# '))) {
+    throw new Error('The local review desk has changes; its files were left untouched.');
+  }
+  return {
+    commit: lines.find(line => line.startsWith('# branch.oid '))?.slice('# branch.oid '.length),
+    branch: lines.find(line => line.startsWith('# branch.head '))?.slice('# branch.head '.length),
+  };
+}
+
+async function checkReviewDesk(cwd: string, gitDir: string, branch: string, commit: string) {
+  const state = await cleanReviewDesk(cwd, gitDir);
+  if (state.branch !== branch || state.commit !== commit) throw new Error('The local review checkout changed; no review started.');
+}
+
+const reviewRegistration = 'cubefarm-review-initializing';
+const deskKey = (clone: string) => path.join(clone, '.git', 'cubefarm-desk-key');
+const deskOwner = (gitDir: string) => path.join(gitDir, 'cubefarm-desk-owner');
+
+async function readDeskMetadata(file: string) {
+  const stat = await lstatIfPresent(file);
+  if (!stat) return null;
+  if (!stat.isFile()) throw new Error('Unrecognized desk ownership metadata. Inspect the desk before retrying.');
+  return (await fs.readFile(file, 'utf8')).trimEnd();
+}
+
+async function ensureDeskKey(clone: string) {
+  const current = await readDeskMetadata(deskKey(clone));
+  if (current !== null) return current;
+  const key = randomUUID();
+  await fs.writeFile(deskKey(clone), key, { flag: 'wx' });
+  return key;
+}
+
+async function reviewOwnership(clone: string, gitDir: string) {
+  const key = await readDeskMetadata(deskKey(clone));
+  const owner = await readDeskMetadata(deskOwner(gitDir));
+  const lock = await readDeskMetadata(path.join(gitDir, 'locked'));
+  if (key && lock) {
+    const [marker, registeredKey, branch, commit, extra] = lock.split(' ');
+    if (marker === reviewRegistration && registeredKey === key && branch?.startsWith('swarm/profile-') &&
+        /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit ?? '') && extra === undefined &&
+        (owner === null || owner === key)) return { key, branch, commit };
+  }
+  if (key && owner === key && lock === null && await lstatIfPresent(path.join(gitDir, 'index'))) return null;
+  throw new Error('The local Review desk has no verifiable app registration or ownership. Files and Git metadata were left untouched. Use a separate local Review worker or ask the desk owner to inspect it.');
+}
+
+async function pinReviewCommit(clone: string): Promise<string> {
+  const ref = `refs/cubefarm/review-fetch/${randomUUID()}`;
+  try {
+    await git(['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+      '--no-prune', '--no-prune-tags', '--refmap=', 'origin', `HEAD:${ref}`], { cwd: clone, timeoutMs: 180_000 });
+    return await git(['rev-parse', '--verify', `${ref}^{commit}`], { cwd: clone });
+  } finally {
+    await git(['update-ref', '-d', ref], { cwd: clone });
+  }
+}
+
+async function completeReviewRegistration(clone: string, cwd: string, gitDir: string, checkout: string[], stillPreparing: () => boolean) {
+  const registration = await reviewOwnership(clone, gitDir);
+  if (!registration) return;
+  const { key, branch, commit } = registration;
+  if (await lstatIfPresent(path.join(gitDir, 'index.lock'))) {
+    throw new Error('The registered local Review desk has an index lock. Inspect it before retrying.');
+  }
+  if (!(await lstatIfPresent(path.join(gitDir, 'index')))) {
+    const head = await git(['symbolic-ref', 'HEAD'], { cwd });
+    const oid = await git(['rev-parse', '--verify', 'HEAD'], { cwd });
+    const entries = await fs.readdir(cwd);
+    if (head !== `refs/heads/${branch}` || oid !== commit || entries.length !== 1 || entries[0] !== '.git') {
+      throw new Error('The registered local review desk has changes; its files were left untouched.');
+    }
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+    // The two-tree merge populates a missing index and preserves entries staged after the check.
+    await git([...checkout, 'read-tree', '-m', '-u', commit, commit], { cwd });
+  }
+  await checkReviewDesk(cwd, gitDir, branch, commit);
+  if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+  if (await readDeskMetadata(deskOwner(gitDir)) === null) {
+    await fs.writeFile(deskOwner(gitDir), key, { flag: 'wx' });
+  }
+  await git(['worktree', 'unlock', cwd], { cwd: clone });
+}
+
+/** Fetch the exact remote branch and prepare without resetting the desk, even if Git refuses the checkout. */
+export function prepareMachineReviewDesk(machine: string, fullName: string, branch: string, stillPreparing: () => boolean = () => true): Promise<{ cwd: string; commit: string }> {
+  return withRepoLock(machineLock(machine, fullName), async () => {
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+    const clone = await ensureMachineClone(machine, fullName, true);
+    const cwd = machineDesk(machine, fullName);
+    const checkout = ['-c', `core.hooksPath=${path.join(clone, '.git', 'HEAD', 'no-hooks')}`, '-c', 'submodule.recurse=false'];
+    const desk = await lstatIfPresent(cwd);
+    const entries = desk?.isDirectory() ? await fs.readdir(cwd) : null;
+    let gitDir = desk && entries?.length !== 0 ? await reviewDeskGitDir(clone, cwd) : null;
+    if (gitDir) {
+      await reviewOwnership(clone, gitDir);
+    } else {
+      const registrations = await git(['worktree', 'list', '--porcelain', '-z'], { cwd: clone });
+      const deskPath = await reviewWorktreePath(cwd);
+      for (const record of registrations.split('\0\0')) {
+        const header = record.split('\0', 1)[0];
+        if (!header.startsWith('worktree ')) continue;
+        const registered = await reviewWorktreePath(path.resolve(header.slice('worktree '.length)));
+        if (samePath(registered, deskPath)) {
+          throw new Error('The local Review desk has an incomplete Git registration. Files and Git metadata were left untouched.');
+        }
+      }
+    }
+    const commit = await pinReviewCommit(clone);
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+    if (gitDir) {
+      await completeReviewRegistration(clone, cwd, gitDir, checkout, stillPreparing);
+      const state = await cleanReviewDesk(cwd, gitDir);
+      if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+      // Git checks again for conflicting edits and ignored files as it switches the tree.
+      if (state.branch !== branch || state.commit !== commit) {
+        await git([...checkout, 'checkout', '--no-overwrite-ignore', '-b', branch, commit], { cwd });
+      }
+    } else {
+      await fs.mkdir(path.dirname(cwd), { recursive: true });
+      const key = await ensureDeskKey(clone);
+      if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+      // Git records the initialization lock during registration, even if the caller stops immediately afterwards.
+      await git([...checkout, 'worktree', 'add', '--no-checkout', '--lock',
+        '--reason', `${reviewRegistration} ${key} ${branch} ${commit}`, '-b', branch, cwd, commit], { cwd: clone });
+      gitDir = await reviewDeskGitDir(clone, cwd);
+      await completeReviewRegistration(clone, cwd, gitDir, checkout, stillPreparing);
+    }
+    if (await reviewOwnership(clone, gitDir)) throw new Error('The local Review desk is still initializing.');
+    await checkReviewDesk(cwd, gitDir, branch, commit);
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+    return { cwd, commit };
+  });
+}
+
+export function verifyMachineReviewDesk(machine: string, fullName: string, branch: string, commit: string): Promise<void> {
+  return withRepoLock(machineLock(machine, fullName), async () => {
+    const clone = machineClone(machine, fullName);
+    const cwd = machineDesk(machine, fullName);
+    const gitDir = await reviewDeskGitDir(clone, cwd);
+    if (await reviewOwnership(clone, gitDir)) throw new Error('The local Review desk is still initializing.');
+    await checkReviewDesk(cwd, gitDir, branch, commit);
+  });
+}
+
+/** A missing or still-initializing desk has never hosted a Review session to release. */
+export function releaseMachineReviewDesk(machine: string, fullName: string, port: number, keep: OfficeProcesses, stillPreparing: () => boolean = () => true): Promise<void> {
+  return withRepoLock(machineLock(machine, fullName), async () => {
+    if (!stillPreparing()) return;
+    const cwd = machineDesk(machine, fullName);
+    const stat = await lstatIfPresent(cwd);
+    if (!stat || (stat.isDirectory() && !(await fs.readdir(cwd)).length)) return;
+    const clone = machineClone(machine, fullName);
+    const gitDir = await reviewDeskGitDir(clone, cwd);
+    if (await reviewOwnership(clone, gitDir) || !stillPreparing()) return;
+    await releaseDirs([cwd], port, keep);
+  });
 }
 
 /** trimDesk for an agent's worktree on its machine. */
@@ -897,16 +1117,16 @@ export function releaseMachine(machine: string, fullName: string, port: number, 
 }
 
 /** Finished swarm/issue-* and qa/pr-* branches in a machine's clone that its worktree doesn't have out and `keep` doesn't name. */
-export function sweepMachine(machine: string, fullName: string, keep: string[]): Promise<number> {
+export function sweepMachine(machine: string, fullName: string, keep: string[], stillAllowed: () => boolean = () => true): Promise<number> {
   return withRepoLock(machineLock(machine, fullName), async () => {
     const clone = machineClone(machine, fullName);
-    if (!(await exists(path.join(clone, '.git')))) return 0;
+    if (!(await exists(path.join(clone, '.git'))) || !stillAllowed()) return 0;
     const g = (args: string[]) => git(args, { cwd: clone, timeoutMs: 60_000 });
     await g(['worktree', 'prune']);
     const out = parseWorktrees(await g(['worktree', 'list', '--porcelain'])).map((w) => w.branch);
     const list = async () => (await g(['for-each-ref', '--format=%(refname)', 'refs/heads/swarm', 'refs/heads/qa'])).split(/\r?\n/).filter(Boolean).map((r) => r.replace(/^refs\/heads\//, ''));
     const doomed = (await list()).filter((b) => OFFICE_BRANCH.test(b) && !keep.includes(b) && !out.includes(b));
-    for (let i = 0; i < doomed.length; i += 40) await g(['branch', '-D', ...doomed.slice(i, i + 40)]).catch(() => undefined);
+    for (let i = 0; i < doomed.length && stillAllowed(); i += 40) await g(['branch', '-D', ...doomed.slice(i, i + 40)]).catch(() => undefined);
     if (!doomed.length) return 0;
     const left = new Set(await list());
     return doomed.filter((b) => !left.has(b)).length;

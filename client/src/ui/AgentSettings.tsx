@@ -3,6 +3,7 @@ import { api } from '../api';
 import { WorkerProfileSelect } from './WorkerProfileSelect';
 import { CodingAgentTestNotice } from './CodingAgentTestNotice';
 import { DEFAULT_CEO_CLI } from '../../../shared/agentDefaults';
+import { supportsWorkerProfile } from '../../../shared/workerProfiles';
 import { isBusy, useStore, type Agent } from '../store';
 import type { AgentCli, AgentPromptView, CliView, CloudMachineState, EffortLevel, MachineHost } from '../../../shared/types';
 import { BUILDS, GLASSES, HEADWEAR, OUTFITS, type AgentStyle } from '../../../shared/looks';
@@ -100,17 +101,26 @@ export function HostSelect({ agent, id, style }: FieldProps) {
   const keySet = useStore((s) => s.cloud.keySet);
   const box = agent.host === 'box';
   const busy = !!agent.task || isBusy(agent);
+  const canMoveLocal = supportsWorkerProfile('local', agent.profile);
   const move = async (to: MachineHost) => {
+    const keepBox = agent.profile === 'review' || agent.keepsReviewBox;
+    const body = to === 'box'
+      ? agent.keepsLocalReviewDesk || agent.profile === 'review'
+        ? 'Their local Review desk and its files stay on this computer.'
+        : 'Their local machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh in an Upstash Box of their own.'
+      : keepBox
+        ? 'Their Box and its files stay paused in Upstash. The Box still counts toward your Box limit and may incur storage charges. The next Review starts on this computer.'
+        : 'Their cloud machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh.';
     const ok = await confirmDialog({
       title: t(to === 'box' ? 'Move {name} to the cloud?' : 'Move {name} back to this computer?', { name: agent.name }),
-      body: t(to === 'box' ? 'Their local machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh in an Upstash Box of their own.' : 'Their cloud machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh.'),
+      body: t(body),
       confirm: t('Move'),
     });
     if (ok) await save(agent.id, { host: to });
   };
   return (
     <select id={id} value={box ? 'box' : 'local'} disabled={busy} style={style} title={t(busy ? 'Move them once their task is done' : 'Where they work')} aria-label={id ? undefined : t('Works on')} onChange={(e) => void move(e.target.value as MachineHost)}>
-      <option value="local">{t('🖥️ This computer')}</option>
+      <option value="local" disabled={!canMoveLocal}>{t('🖥️ This computer')}{!canMoveLocal && ` ${t('(switch to Generic worker first)')}`}</option>
       <option value="box" disabled={!box && !keySet}>
         ☁️ Upstash Box{t(!box && !keySet ? ' (connect Upstash in Settings first)' : '')}
       </option>
@@ -364,7 +374,7 @@ export function AgentSetup({ agent }: { agent: Agent }) {
             <HostSelect agent={agent} id={`${id}-host`} />
           </label>
         )}
-        {!ceo && agent.host === 'box' && <WorkerProfileSelect value={agent.profile} disabled={isBusy(agent) || !!agent.task} onChange={profile => { void api.updateAgent(agent.id, { profile }).catch(() => undefined); }} />}
+        {!ceo && <WorkerProfileSelect host={agent.host} value={agent.profile} disabled={isBusy(agent) || !!agent.task} onChange={profile => { void api.updateAgent(agent.id, { profile }).catch(() => undefined); }} />}
         <label className="field" htmlFor={`${id}-model`}>
           <span><T>Model</T></span>
           <ModelInput agent={agent} id={`${id}-model`} className="" />
@@ -378,6 +388,8 @@ export function AgentSetup({ agent }: { agent: Agent }) {
       {(agent.cli || (ceo ? DEFAULT_CEO_CLI : defaultCli)) === 'opencode' && <OpenCodeConnections agent={agent} />}
       {agent.host === 'box' && <p className="muted small"><T>A ready Box describes its machine, not provider authentication or quota. Finish Sign in in this agent’s terminal and check its model before assigning work.</T></p>}
       {!ceo && agent.host === 'box' && <p className="muted small"><T>Review and Deploy are reserved for manual tasks, not automatic issues or PR QA. Clear the desk before changing profile; the same Box and logins are retained.</T></p>}
+      {!ceo && agent.keepsLocalReviewDesk && <p className="muted small"><T>This worker has a preserved Review desk. Use a separate Generic worker for issues and PRs.</T></p>}
+      {!ceo && agent.host !== 'box' && !agent.keepsLocalReviewDesk && <p className="muted small"><T>Application review runs on this computer and is started manually from the terminal. Use Generic worker for issues, PR QA and fixes. Clear the desk before changing profile.</T></p>}
       <LookEditor agent={agent} />
       <PromptPreview agent={agent} />
       <p className="muted small"><T>Name and model save when you leave them; the rest, and looks, as you pick them. Running sessions aren’t restarted.</T></p>

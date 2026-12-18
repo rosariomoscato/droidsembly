@@ -25,6 +25,7 @@ function fixture(host = 'box') {
     state: { agents: [a], repos: [repo], held: [], settings: { defaultEffort: '' } },
     agentRt: new Map([[a.id, rt]]), repoRt: new Map([[repo.id, { issues: [issue], cloneStatus: 'ready' }]]),
     dropping: new Map(), issuePreparations: new Set(), deskAlerts: new Map(), quotaWaiting: new Map(), signIns: new Map(), activity: new Map(),
+    movingReviewAgents: new Map(),
     ensureUsage: vi.fn(), ensureSlot: vi.fn(), isHeld: () => false, emitAgent: vi.fn(), save: vi.fn(), appendLog: vi.fn(), postMessage: vi.fn(),
     agentView: (agent: any) => ({ ...agent }), cloudWorkPaused: () => false,
     beginTask: (Swarm.prototype as any).beginTask,

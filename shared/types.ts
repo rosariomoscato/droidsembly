@@ -256,6 +256,8 @@ export interface AgentView {
   cli: AgentCli | ''; // the CLI they run in the terminal runtime ('' = the office default)
   host?: MachineHost; // where their machine is: an Upstash Box, or this computer (absent: local; the CEO always is)
   profile?: import('./workerProfiles.ts').WorkerProfile;
+  keepsLocalReviewDesk?: boolean;
+  keepsReviewBox?: boolean;
   profileRun?: import('./workerProfiles.ts').ProfileRunView | null;
   cloud?: CloudMachineState; // their Box's state (absent for local agents)
   needsSignIn?: boolean; // a cloud agent whose coding agent waits for the manager to sign it in, in their terminal (docs/cloud.md)
