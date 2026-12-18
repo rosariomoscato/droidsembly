@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HOME_DIR, WORKSPACE_ROOT } from './config.ts';
@@ -908,7 +909,8 @@ async function reviewDeskGitDir(clone: string, cwd: string) {
   }
   const [root, common, gitDir] = (await git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir'], { cwd })).split(/\r?\n/);
   if (!samePath(await fs.realpath(root), await fs.realpath(cwd)) ||
-      !samePath(await fs.realpath(common), await fs.realpath(path.join(clone, '.git')))) {
+      !samePath(await fs.realpath(common), await fs.realpath(path.join(clone, '.git'))) ||
+      !samePath(await fs.realpath(path.resolve(gitDir, (await fs.readFile(path.join(gitDir, 'gitdir'), 'utf8')).trimEnd())), await fs.realpath(path.join(cwd, '.git')))) {
     throw new Error('The existing desk belongs to another checkout; its files were left untouched.');
   }
   return gitDir;
@@ -934,12 +936,45 @@ async function checkReviewDesk(clone: string, cwd: string, branch: string, commi
   if (state.branch !== branch || state.commit !== commit) throw new Error('The local review checkout changed; no review started.');
 }
 
-const reviewInitMarker = (gitDir: string) => path.join(gitDir, 'cubefarm-review-initializing');
+const reviewRegistration = 'cubefarm-review-initializing';
 
-async function populateReviewDesk(cwd: string, gitDir: string, checkout: string[]) {
-  // An empty index and a non-forcing merge protect files that arrive after registration.
-  await git([...checkout, 'read-tree', '-m', '-u', 'HEAD'], { cwd });
-  await fs.unlink(reviewInitMarker(gitDir));
+async function pinReviewCommit(clone: string): Promise<string> {
+  const ref = `refs/cubefarm/review-fetch/${randomUUID()}`;
+  try {
+    await git(['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+      '--no-prune', '--no-prune-tags', '--refmap=', 'origin', `HEAD:${ref}`], { cwd: clone, timeoutMs: 180_000 });
+    return await git(['rev-parse', '--verify', `${ref}^{commit}`], { cwd: clone });
+  } finally {
+    await git(['update-ref', '-d', ref], { cwd: clone });
+  }
+}
+
+async function completeReviewRegistration(clone: string, cwd: string, gitDir: string, checkout: string[], stillPreparing: () => boolean) {
+  const lock = path.join(gitDir, 'locked');
+  if (!(await lstatIfPresent(lock))) {
+    if (!(await lstatIfPresent(path.join(gitDir, 'index')))) {
+      throw new Error('The local review desk has no index or verifiable registration. Inspect its files and Git metadata before retrying.');
+    }
+    return;
+  }
+  const [marker, branch, commit, extra] = (await fs.readFile(lock, 'utf8')).trimEnd().split(' ');
+  if (marker !== reviewRegistration || !branch?.startsWith('swarm/profile-') || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit ?? '') || extra !== undefined) {
+    throw new Error('The local review desk has an unrecognized worktree lock. Inspect it before retrying.');
+  }
+  if (!(await lstatIfPresent(path.join(gitDir, 'index')))) {
+    const head = await git(['symbolic-ref', 'HEAD'], { cwd });
+    const oid = await git(['rev-parse', '--verify', 'HEAD'], { cwd });
+    const entries = await fs.readdir(cwd);
+    if (head !== `refs/heads/${branch}` || oid !== commit || entries.length !== 1 || entries[0] !== '.git') {
+      throw new Error('The registered local review desk has changes; its files were left untouched.');
+    }
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+    // The two-tree merge populates a missing index and preserves entries staged after the check.
+    await git([...checkout, 'read-tree', '-m', '-u', commit, commit], { cwd });
+  }
+  await checkReviewDesk(clone, cwd, branch, commit);
+  if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
+  await git(['worktree', 'unlock', cwd], { cwd: clone });
 }
 
 /** Fetch the exact remote branch and prepare without resetting the desk, even if Git refuses the checkout. */
@@ -948,34 +983,30 @@ export function prepareMachineReviewDesk(machine: string, fullName: string, bran
     if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
     const clone = await ensureMachineClone(machine, fullName, true);
     const cwd = machineDesk(machine, fullName);
-    await git(['fetch', '--no-tags', '--no-recurse-submodules', 'origin', 'HEAD'], { cwd: clone, timeoutMs: 180_000 });
-    const commit = await git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], { cwd: clone });
+    const commit = await pinReviewCommit(clone);
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
     const checkout = ['-c', `core.hooksPath=${path.join(clone, '.git', 'HEAD', 'no-hooks')}`, '-c', 'submodule.recurse=false'];
     const desk = await lstatIfPresent(cwd);
     const entries = desk?.isDirectory() ? await fs.readdir(cwd) : null;
     if (desk && entries?.length !== 0) {
       const gitDir = await reviewDeskGitDir(clone, cwd);
-      if (await lstatIfPresent(reviewInitMarker(gitDir)) && !(await lstatIfPresent(path.join(gitDir, 'index')))) {
-        // A refused first checkout can be retried once the conflicting files are moved aside.
-        // Do not populate a desk that has user files or an index left by another operation.
-        if (entries?.length !== 1 || entries[0] !== '.git') throw new Error('The local review desk has changes; its files were left untouched.');
-        if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
-        await populateReviewDesk(cwd, gitDir, checkout);
-      }
-      await cleanReviewDesk(cwd, gitDir);
+      await completeReviewRegistration(clone, cwd, gitDir, checkout, stillPreparing);
+      const state = await cleanReviewDesk(cwd, gitDir);
       if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
       // Git checks again for conflicting edits and ignored files as it switches the tree.
-      await git([...checkout, 'checkout', '--no-overwrite-ignore', '-b', branch, commit], { cwd });
+      if (state.branch !== branch || state.commit !== commit) {
+        await git([...checkout, 'checkout', '--no-overwrite-ignore', '-b', branch, commit], { cwd });
+      }
     } else {
       await fs.mkdir(path.dirname(cwd), { recursive: true });
       if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
-      // Register first; populate the empty index without overwriting files that appeared in the meantime.
-      await git([...checkout, 'worktree', 'add', '--no-checkout', '-b', branch, cwd, commit], { cwd: clone });
-      const gitDir = await reviewDeskGitDir(clone, cwd);
-      await fs.writeFile(reviewInitMarker(gitDir), '', { flag: 'wx' });
-      await populateReviewDesk(cwd, gitDir, checkout);
+      // Git records the initialization lock during registration, even if the caller stops immediately afterwards.
+      await git([...checkout, 'worktree', 'add', '--no-checkout', '--lock',
+        '--reason', `${reviewRegistration} ${branch} ${commit}`, '-b', branch, cwd, commit], { cwd: clone });
+      await completeReviewRegistration(clone, cwd, await reviewDeskGitDir(clone, cwd), checkout, stillPreparing);
     }
     await checkReviewDesk(clone, cwd, branch, commit);
+    if (!stillPreparing()) throw new Error('Local review preparation was cancelled.');
     return { cwd, commit };
   });
 }

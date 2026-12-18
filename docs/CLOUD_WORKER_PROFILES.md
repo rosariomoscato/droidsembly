@@ -24,7 +24,9 @@ deployment.
 An existing worker's **Setup** has the same selector. Finish or stop their
 work, wait for cleanup, then **Clear desk** before changing profile. This keeps
 the same machine and its logins, but clears the old task/report and conversation.
-An idle Review worker can keep their profile when moving to this computer.
+To keep a cloud Review worker and its Box files, create a separate local Review
+worker. The office blocks moving the cloud Review worker to this computer
+because it cannot verify a complete, safe transfer of the Box files.
 Switch Vercel workers back to Generic before moving them to the local computer.
 
 Review and Deploy workers do not take automatic issues, PR QA or fixes; direct
@@ -54,6 +56,12 @@ files are not deliberately removed. This is not an arbitrary branch/PR selector.
 Profiles respect existing capacity and provider-quota gates. Local Review uses
 the agent's isolated desk and the configured local runtime. Box workers also
 respect cloud pause and need their Box's own login, just like generic workers.
+
+### Local Review branches
+
+The local desk cleanup keeps `swarm/profile-*` branches. A previous task branch
+can be the only reference to commits made on that desk, even after the worktree
+switches to a later task. Branches therefore accumulate as Review tasks run.
 
 ## Application review
 

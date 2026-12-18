@@ -106,14 +106,40 @@ describe('manual local review', () => {
     expect(sessions).not.toHaveBeenCalled();
   });
 
-  it('keeps Review on an idle move from Box and refuses moving Vercel', async () => {
+  it('keeps the Box on a refused Review transfer and retains the Generic path', async () => {
     const { swarm, worker, agent } = await office();
+    const remove = vi.spyOn(swarm['boxMachines'], 'remove').mockResolvedValue({ removed: true, patches: [] });
     swarm.updateAgent(worker.id, { profile: 'vercel' });
     expect(() => swarm.updateAgent(worker.id, { host: 'local' })).toThrow('Switch to Generic');
     expect(() => swarm.updateAgent(worker.id, { host: 'local', profile: 'generic' })).toThrow('separately');
     swarm.updateAgent(worker.id, { profile: 'review' });
+    expect(() => swarm.updateAgent(worker.id, { host: 'local', name: 'Changed' })).toThrow('a complete, safe transfer cannot be verified');
+    expect(agent()).toMatchObject({ host: 'box', profile: 'review', task: null, status: 'idle', name: worker.name });
+    expect(remove).not.toHaveBeenCalled();
+    swarm.updateAgent(worker.id, { profile: 'generic' });
     swarm.updateAgent(worker.id, { host: 'local' });
-    expect(agent()).toMatchObject({ host: 'local', profile: 'review', task: null });
+    expect(agent()).toMatchObject({ host: 'local', profile: 'generic', task: null });
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not launch a local Review when stopped during its final checkout verification', async () => {
+    const { backend, swarm, repo } = await connectedOffice();
+    const worker = swarm.hireAgent(repo.id, { host: 'local', profile: 'review' });
+    const sessions = vi.spyOn(backend, 'startSession');
+    vi.spyOn(backend.machines, 'prepareReviewDesk').mockResolvedValueOnce({ cwd: '/demo/desk', commit: 'a'.repeat(40) });
+    let finishVerification!: () => void;
+    const pending = new Promise<void>(resolve => { finishVerification = resolve; });
+    const verify = vi.spyOn(backend.machines, 'verifyReviewDesk').mockImplementationOnce(() => pending);
+    swarm.startProfile(worker.id, { instructions: 'Review the app' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(verify).toHaveBeenCalledTimes(1);
+    swarm.stopAgent(worker.id);
+    swarm.resetAgent(worker.id);
+    expect(() => swarm.updateAgent(worker.id, { host: 'box' })).toThrow('cleanup');
+    finishVerification();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(swarm.profileReport(worker.id)?.phase).toBe('stopped');
+    expect(sessions).not.toHaveBeenCalled();
   });
 });
 

@@ -6,7 +6,7 @@ import * as exec from './exec.ts';
 import { MACHINES_DIR, machineDesk, prepareMachineReviewDesk, setLocalPath } from './workspace.ts';
 
 const repo = 'test/local-review';
-let source: { root: string; main: string; commit: string };
+let source: { root: string; main: string; commit: string; localCommit: string };
 const machines: string[] = [];
 
 beforeAll(async () => {
@@ -20,9 +20,14 @@ beforeAll(async () => {
   await fs.writeFile(path.join(main, 'app.txt'), 'original');
   await fs.writeFile(path.join(main, '.gitignore'), 'stay.cache\n');
   await g(['add', '.']);
-  await g(['-c', `core.hooksPath=${path.join(root, 'no-hooks')}`, '-c', 'user.name=Review fixture', '-c', 'user.email=review@example.test', 'commit', '-qm', 'Fixture']);
-  source = { root, main, commit: await g(['rev-parse', 'HEAD']) };
+  const commitArgs = ['-c', `core.hooksPath=${path.join(root, 'no-hooks')}`, '-c', 'user.name=Review fixture', '-c', 'user.email=review@example.test', 'commit'];
+  await g([...commitArgs, '-qm', 'Fixture']);
+  const localCommit = await g(['rev-parse', 'HEAD']);
+  await g(['checkout', '-qb', 'review-default']);
+  await g([...commitArgs, '--allow-empty', '-qm', 'Remote default differs from the local checkout']);
+  source = { root, main, localCommit, commit: await g(['rev-parse', 'HEAD']) };
   await g(['clone', '-q', '--bare', main, origin]);
+  await g(['checkout', '-q', 'main']);
   await g(['remote', 'add', 'origin', origin]);
   setLocalPath(repo, main);
 }, 25_000);
@@ -31,10 +36,12 @@ function fixture(name: string) {
   const machine = `${path.basename(source.root)}-${name}`;
   machines.push(machine);
   const cwd = machineDesk(machine, repo);
+  const clone = path.join(MACHINES_DIR, machine, 'repos', 'test__local-review');
   const g = (args: string[]) => exec.git(args, { cwd });
+  const inClone = (args: string[]) => exec.git(args, { cwd: clone });
   const branch = `swarm/profile-${name}`;
   const prep = (next = branch) => prepareMachineReviewDesk(machine, repo, next);
-  return { machine, cwd, g, branch, prep };
+  return { machine, cwd, g, inClone, branch, prep };
 }
 
 afterEach(async () => {
@@ -71,6 +78,43 @@ it('pins the remote default SHA and preserves ignored files when switching branc
   expect(await fs.readFile(cache, 'utf8')).toBe('keep');
 });
 
+it('pins origin HEAD while a concurrent fetch rewrites the shared FETCH_HEAD', { timeout: 25_000 }, async () => {
+  const f = fixture('concurrent-fetch');
+  const git = exec.git;
+  vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
+    const result = await git(args, opts);
+    if (args.some(arg => arg.startsWith('HEAD:refs/cubefarm/review-fetch/'))) {
+      await git(['fetch', '--no-tags', 'origin', 'refs/heads/main'], opts);
+    }
+    return result;
+  });
+  expect(source.commit).not.toBe(source.localCommit);
+  expect(await f.prep()).toEqual({ cwd: f.cwd, commit: source.commit });
+  expect(await f.inClone(['rev-parse', 'FETCH_HEAD'])).toBe(source.localCommit);
+  expect(await f.inClone(['for-each-ref', 'refs/cubefarm/review-fetch/'])).toBe('');
+});
+
+it.each(['failure', 'cancellation'])('cleans only its pin on fetch %s', { timeout: 25_000 }, async mode => {
+  const f = fixture(`fetch-${mode}`);
+  const git = exec.git;
+  const other = 'refs/cubefarm/review-fetch/other-attempt';
+  let preparing = true;
+  vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
+    const result = await git(args, opts);
+    if (args.some(arg => arg.startsWith('HEAD:refs/cubefarm/review-fetch/'))) {
+      await git(['update-ref', other, source.localCommit], opts);
+      if (mode === 'failure') throw new Error('simulated fetch failure after writing the pin');
+      preparing = false;
+    }
+    return result;
+  });
+  await expect(prepareMachineReviewDesk(f.machine, repo, f.branch, () => preparing))
+    .rejects.toThrow(mode === 'failure' ? 'simulated fetch failure' : 'cancelled');
+  expect(await f.inClone(['for-each-ref', '--format=%(refname)', 'refs/cubefarm/review-fetch/'])).toBe(other);
+  expect(await f.inClone(['rev-parse', other])).toBe(source.localCommit);
+  await expect(fs.lstat(f.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 it('preserves a dirty tracked file created just before checkout rejects the new tree', { timeout: 25_000 }, async () => {
   const f = fixture('race');
   await f.prep();
@@ -105,6 +149,50 @@ it('refuses a worktree belonging to a different clone', { timeout: 25_000 }, asy
   expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
 });
 
+it('does not populate a worktree registered independently in the same clone', { timeout: 25_000 }, async () => {
+  const f = fixture('external-registration');
+  const git = exec.git;
+  const external = vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
+    if (args.includes('worktree') && args.includes('add')) {
+      await git(['worktree', 'add', '--no-checkout', '-b', 'swarm/profile-external', f.cwd, source.commit], opts);
+      throw new Error('external registration won the race');
+    }
+    return git(args, opts);
+  });
+  await expect(f.prep()).rejects.toThrow('external registration');
+  external.mockRestore();
+  await expect(f.prep()).rejects.toThrow('no index or verifiable registration');
+  expect(await f.g(['symbolic-ref', '--short', 'HEAD'])).toBe('swarm/profile-external');
+  expect(await fs.readdir(f.cwd)).toEqual(['.git']);
+});
+
+it.each(['interruption', 'cancellation'])('recovers after %s immediately after registration', { timeout: 25_000 }, async mode => {
+  const f = fixture(`registration-${mode}`);
+  const git = exec.git;
+  let preparing = true;
+  const raced = vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
+    const result = await git(args, opts);
+    if (args.includes('worktree') && args.includes('add')) {
+      if (mode === 'interruption') throw new Error('simulated exit immediately after registration');
+      preparing = false;
+    }
+    return result;
+  });
+  await expect(prepareMachineReviewDesk(f.machine, repo, f.branch, () => preparing))
+    .rejects.toThrow(mode === 'interruption' ? 'simulated exit' : 'cancelled');
+  expect(raced.mock.calls.some(([args]) => args.includes('read-tree'))).toBe(false);
+  raced.mockRestore();
+  expect(await fs.readdir(f.cwd)).toEqual(['.git']);
+  const file = path.join(f.cwd, 'stay.cache');
+  await fs.writeFile(file, 'user file');
+  await expect(f.prep('swarm/profile-recovery')).rejects.toThrow('has changes');
+  expect(await fs.readFile(file, 'utf8')).toBe('user file');
+  await fs.rename(file, path.join(source.root, `saved-${mode}`));
+  expect(await f.prep('swarm/profile-recovery')).toEqual({ cwd: f.cwd, commit: source.commit });
+  expect(await f.g(['rev-parse', f.branch])).toBe(source.commit);
+  expect(await f.inClone(['worktree', 'list', '--porcelain'])).not.toContain('locked');
+});
+
 it('preserves a file raced into the first checkout and retries once it is moved aside', { timeout: 25_000 }, async () => {
   const f = fixture('new');
   const file = path.join(f.cwd, 'app.txt');
@@ -120,4 +208,20 @@ it('preserves a file raced into the first checkout and retries once it is moved 
   expect(await f.prep('swarm/profile-retry')).toEqual({ cwd: f.cwd, commit: source.commit });
   expect(await fs.readFile(file, 'utf8')).toBe('original');
   expect(await fs.readFile(path.join(source.root, 'saved-user-file'), 'utf8')).toBe('user file before first checkout');
+});
+
+it('preserves a file staged after the empty-index check', { timeout: 25_000 }, async () => {
+  const f = fixture('staged-registration');
+  const file = path.join(f.cwd, 'app.txt');
+  const git = exec.git;
+  vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
+    if (args.includes('read-tree')) {
+      await fs.writeFile(file, 'staged by user');
+      await git(['add', 'app.txt'], opts);
+    }
+    return git(args, opts);
+  });
+  await expect(f.prep()).rejects.toThrow('has changes');
+  expect(await f.g(['show', ':app.txt'])).toBe('staged by user');
+  expect(await fs.readFile(file, 'utf8')).toBe('staged by user');
 });

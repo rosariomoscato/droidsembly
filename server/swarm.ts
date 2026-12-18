@@ -2583,6 +2583,9 @@ export class Swarm {
     if (a.task || BUSY.includes(a.status)) throw new HttpError(409, `${a.name} is on a task: move them once it's done.`);
     const rt = this.agentRt.get(a.id);
     if (rt?.session || rt?.pendingBoxStart || this.issuePreparations.has(a.id) || this.finishingAgents.has(a.id) || this.dropping.has(a.id)) throw new HttpError(409, 'Wait for the current work and cleanup to finish before moving this worker.');
+    if (a.host === 'box' && to === 'local' && a.profile === 'review') {
+      throw new HttpError(409, 'This Review worker stays on its Box because a complete, safe transfer cannot be verified. Create a separate local Review worker to keep the Box and its files.');
+    }
     const host = this.hostFor(to, a.cli || this.state.settings.defaultCli, true, a);
     const from = a.host ?? 'local';
     this.agentRt.get(a.id)?.terminal?.releaseIdle?.(); // a CLI still waiting at its prompt stays where it was
@@ -3107,9 +3110,11 @@ export class Swarm {
     const branch = `swarm/profile-${run.id}`;
     this.beginTask(a, { task: 'profile', issueNumber: null, issueTitle: a.profile === 'review' ? 'Application review' : 'Vercel preflight', branch, prNumber: null, prUrl: null, sessionId: null, sessionCli: null }, a.host === 'box' ? 'Manual cloud profile task' : 'Manual local profile task', 'Preparing an isolated worktree without running project scripts…');
     this.issuePreparations.add(id);
-    const stillPreparing = () => !this.stopping && a.status === 'preparing' && a.profileRun === run && this.state.agents.includes(a);
+    const stillPreparing = () => !this.stopping && a.status === 'preparing' && a.task === 'profile'
+      && a.profileRun === run && a.branch === branch && this.state.agents.includes(a);
     void (async () => {
       await this.agentRt.get(id)?.terminal?.releaseIdle?.();
+      if (!stillPreparing()) return;
       await this.releaseDesk(a, repo);
       if (!stillPreparing()) return;
       const machine = this.machineOf(a);
