@@ -20,7 +20,7 @@ export interface MachineProvider {
   /** Free disk space on an idle worktree (node_modules, build output); null when there's none or it's busy. */
   trimDesk(machine: string, fullName: string, stillIdle: () => boolean): Promise<DeskTrim | null>;
   /** Delete finished swarm/qa branches in the agent's clone that nothing in `keep` names; returns how many went. */
-  sweep(machine: string, fullName: string, keep: string[]): Promise<number>;
+  sweep(machine: string, fullName: string, keep: string[], stillAllowed?: () => boolean): Promise<number>;
   /** Remove the machine; work on no remote branch is saved to leftovers first. removed: false while it's in use. */
   remove(machine: string): Promise<{ removed: boolean; patches: string[] }>;
   /** The machines that exist. */
@@ -55,7 +55,7 @@ export function localMachines(keep: () => OfficeProcesses): LocalMachineProvider
     },
     release: (machine, fullName, port) => workspace.releaseMachine(machine, fullName, port, keep()),
     trimDesk: (machine, fullName, stillIdle) => workspace.trimMachineDesk(machine, fullName, stillIdle),
-    sweep: (machine, fullName, keepBranches) => workspace.sweepMachine(machine, fullName, keepBranches),
+    sweep: workspace.sweepMachine,
     remove: (machine) => workspace.removeMachine(machine),
     list: () => workspace.listMachines(),
     exists: async (machine, fullName) => fs.existsSync(workspace.machineDesk(machine, fullName)),

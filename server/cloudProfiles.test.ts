@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebSocket } from 'ws';
 import { createDemoBackend } from './demo.ts';
+import { git } from './exec.ts';
 import { DEFAULT_CLOUD } from '../shared/cloud.ts';
 import { Swarm } from './swarm.ts';
 
@@ -19,6 +21,8 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 async function connectedOffice() {
   const backend = createDemoBackend();
+  // These fixtures exercise agent lifecycles, not demo preview sockets.
+  backend.previews = { ...backend.previews, hasDefault: async () => false };
   const swarm = new Swarm(backend);
   const connecting = swarm.connectRepo('demo-co/pixel-todo', { onboardCeo: false, autoAssign: false, autoMerge: false });
   await vi.advanceTimersByTimeAsync(2000);
@@ -39,6 +43,16 @@ async function office(profile: 'review' | 'vercel' = 'review', cli: 'claude' | '
   const agent = () => swarm.snapshot().agents.find(a => a.id === worker.id)!;
   expect(agent().needsSignIn).toBe(false);
   return { backend, swarm, repo, worker, agent };
+}
+
+async function shutdownWithFakeClock(swarm: Swarm) {
+  let done = false;
+  const shutdown = swarm.shutdown();
+  const settled = () => { done = true; };
+  void shutdown.then(settled, settled);
+  // The headless terminal parses pending writes on timers before persisting.
+  await vi.waitFor(() => expect(done).toBe(true));
+  await shutdown;
 }
 
 describe('manual local review', () => {
@@ -301,6 +315,100 @@ describe('manual local review', () => {
     expect(resume).toHaveBeenCalledWith(original.id);
     expect(create).not.toHaveBeenCalled();
     expect(await api.get(original.id)).toMatchObject({ id: original.id });
+  });
+
+  it('keeps indexed and untracked local files through a failed cloud resume, restart and return', async () => {
+    const { backend, swarm, repo, worker } = await office();
+    const machine = swarm['agent'](worker.id).machine!;
+    const api = swarm.cloud.boxApi()!;
+    const desk = await fs.mkdtemp(path.join(home, 'retained-desk-'));
+    try {
+      await git(['init', '-q'], { cwd: desk });
+      await fs.writeFile(path.join(desk, 'indexed.txt'), 'indexed contents');
+      await fs.writeFile(path.join(desk, 'notes.txt'), 'untracked contents');
+      await git(['add', 'indexed.txt'], { cwd: desk });
+      const readFiles = async () => [await git(['show', ':indexed.txt'], { cwd: desk }),
+        await fs.readFile(path.join(desk, 'indexed.txt'), 'utf8'),
+        await fs.readFile(path.join(desk, 'notes.txt'), 'utf8')];
+      vi.spyOn(backend.machines, 'list').mockResolvedValue([machine]);
+      const remove = vi.spyOn(backend.machines, 'remove').mockResolvedValue({ removed: false, patches: [] });
+      const sweep = vi.spyOn(backend.machines, 'sweep');
+      await swarm.updateAgent(worker.id, { host: 'local' });
+      vi.spyOn(api, 'resume').mockRejectedValueOnce(new Error('synthetic resume failure'));
+      await swarm.updateAgent(worker.id, { host: 'box' });
+      await vi.advanceTimersByTimeAsync(0);
+      await swarm['sweepMachines']();
+      expect(await readFiles()).toEqual(['indexed contents', 'indexed contents', 'untracked contents']);
+      expect(remove).not.toHaveBeenCalledWith(machine);
+      await shutdownWithFakeClock(swarm);
+
+      const restored = new Swarm(backend);
+      const starting = restored.init();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await starting;
+      try {
+        await restored['sweepMachines']();
+        await restored.updateAgent(worker.id, { host: 'local' });
+        restored.updateAgent(worker.id, { profile: 'generic' });
+        await restored['sweepFloor'](repo.id);
+        expect(await readFiles()).toEqual(['indexed contents', 'indexed contents', 'untracked contents']);
+        expect(remove).not.toHaveBeenCalledWith(machine);
+        expect(sweep.mock.calls.some(([target]) => target === machine)).toBe(false);
+      } finally {
+        await shutdownWithFakeClock(restored);
+      }
+    } finally {
+      await fs.rm(desk, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.each(['recorded', 'legacy'])('refuses a first Review move after restart with a %s identity and a same-label replacement', async identity => {
+    const { backend, swarm, worker } = await office();
+    const a = swarm['agent'](worker.id);
+    const api = swarm.cloud.boxApi()!;
+    const [original] = await api.list();
+    expect(a.reviewBoxId).toBe(original.id);
+    if (identity === 'legacy') delete a.reviewBoxId;
+    await shutdownWithFakeClock(swarm);
+    await api.remove(original.id);
+    const creating = api.create({ name: original.name, labels: original.labels, size: 'small' });
+    await vi.advanceTimersByTimeAsync(2500);
+    const replacement = await creating;
+    const pause = vi.spyOn(api, 'pause');
+    const restored = new Swarm(backend);
+    const starting = restored.init();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await starting;
+    try {
+      expect(restored['agent'](worker.id).reviewBoxId).toBe(identity === 'recorded' ? original.id : undefined);
+      await expect(restored.updateAgent(worker.id, { host: 'local' })).rejects.toThrow(
+        identity === 'legacy' ? 'no verified ID' : 'could not be confirmed');
+      expect(restored['agent'](worker.id).host).toBe('box');
+      expect(restored['retainedReviewBox'](worker.id)).toBeUndefined();
+      expect(pause).not.toHaveBeenCalledWith(replacement.id);
+    } finally {
+      await shutdownWithFakeClock(restored);
+    }
+  });
+
+  it('blocks new capacity after a retained Box inventory fails but can reuse the verified Box', async () => {
+    const { swarm, repo, worker } = await office();
+    swarm.updateSettings({ cloud: { ...DEFAULT_CLOUD, boxLimit: 2 } });
+    const api = swarm.cloud.boxApi()!;
+    const [original] = await api.list();
+    await swarm.updateAgent(worker.id, { host: 'local' });
+    const list = vi.spyOn(api, 'list').mockRejectedValueOnce(new Error('synthetic inventory failure'));
+    await expect(swarm.cloud.count()).rejects.toThrow('synthetic inventory failure');
+    expect(() => swarm.hireAgent(repo.id, { host: 'box', strict: true })).toThrow('Verify the current account inventory');
+    list.mockRestore();
+    swarm.updateSettings({ cloud: { ...DEFAULT_CLOUD, boxLimit: 1 } });
+    const create = vi.spyOn(api, 'create');
+    const resume = vi.spyOn(api, 'resume');
+    await swarm.updateAgent(worker.id, { host: 'box' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(resume).toHaveBeenCalledWith(original.id);
+    expect(await api.get(original.id)).toMatchObject({ status: 'running' });
+    expect(create).not.toHaveBeenCalled();
   });
 
   it.each(['rejected', 'unconfirmed'])('keeps host and profile on a %s Box pause', async mode => {

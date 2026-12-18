@@ -1117,16 +1117,16 @@ export function releaseMachine(machine: string, fullName: string, port: number, 
 }
 
 /** Finished swarm/issue-* and qa/pr-* branches in a machine's clone that its worktree doesn't have out and `keep` doesn't name. */
-export function sweepMachine(machine: string, fullName: string, keep: string[]): Promise<number> {
+export function sweepMachine(machine: string, fullName: string, keep: string[], stillAllowed: () => boolean = () => true): Promise<number> {
   return withRepoLock(machineLock(machine, fullName), async () => {
     const clone = machineClone(machine, fullName);
-    if (!(await exists(path.join(clone, '.git')))) return 0;
+    if (!(await exists(path.join(clone, '.git'))) || !stillAllowed()) return 0;
     const g = (args: string[]) => git(args, { cwd: clone, timeoutMs: 60_000 });
     await g(['worktree', 'prune']);
     const out = parseWorktrees(await g(['worktree', 'list', '--porcelain'])).map((w) => w.branch);
     const list = async () => (await g(['for-each-ref', '--format=%(refname)', 'refs/heads/swarm', 'refs/heads/qa'])).split(/\r?\n/).filter(Boolean).map((r) => r.replace(/^refs\/heads\//, ''));
     const doomed = (await list()).filter((b) => OFFICE_BRANCH.test(b) && !keep.includes(b) && !out.includes(b));
-    for (let i = 0; i < doomed.length; i += 40) await g(['branch', '-D', ...doomed.slice(i, i + 40)]).catch(() => undefined);
+    for (let i = 0; i < doomed.length && stillAllowed(); i += 40) await g(['branch', '-D', ...doomed.slice(i, i + 40)]).catch(() => undefined);
     if (!doomed.length) return 0;
     const left = new Set(await list());
     return doomed.filter((b) => !left.has(b)).length;

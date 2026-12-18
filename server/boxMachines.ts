@@ -53,6 +53,9 @@ export interface BoxMachinesDeps {
   api: () => BoxApi | null;
   office: () => string;
   retainedId?: (machine: string) => string | undefined;
+  reviewBoxId?: (machine: string) => string | undefined;
+  reviewBoxCreated?: (machine: string, box: BoxInfo, api: BoxApi) => void;
+  beforeCreate?: (machine: string, api: BoxApi) => Promise<void> | undefined;
   unresolvedRetention?: (machine: string) => boolean;
   protects?: (box: Pick<BoxInfo, 'id' | 'labels'>) => boolean;
   size: () => BoxSize;
@@ -114,9 +117,13 @@ export class BoxMachines implements MachineProvider {
     return this.states.get(machine) ?? (this.ids.has(machine) ? 'ready' : 'none');
   }
 
+  private expectedReviewBoxId(machine: string) {
+    return this.deps.retainedId?.(machine) ?? this.deps.reviewBoxId?.(machine);
+  }
+
   /** The machine's Box id, looked up on the account once (null: it has none). */
   async boxId(machine: string): Promise<string | null> {
-    const retained = this.deps.retainedId?.(machine);
+    const retained = this.expectedReviewBoxId(machine);
     if (retained) return (await this.existingReviewBox(machine, retained)).id;
     if (this.deps.unresolvedRetention?.(machine)) throw new Error('The previous Review Box has no verified ID.');
     const known = this.ids.get(machine);
@@ -132,7 +139,7 @@ export class BoxMachines implements MachineProvider {
   /** Its Box when it's running right now, else null (housekeeping leaves paused Boxes asleep). */
   private async running(machine: string): Promise<string | null> {
     const api = this.deps.api();
-    const bound = this.deps.retainedId?.(machine) || this.deps.unresolvedRetention?.(machine);
+    const bound = this.expectedReviewBoxId(machine) || this.deps.unresolvedRetention?.(machine);
     const cached = bound ? undefined : this.ids.get(machine);
     const id = cached ?? await this.boxId(machine).catch(() => null);
     if (!id) return null;
@@ -149,7 +156,7 @@ export class BoxMachines implements MachineProvider {
 
   /** The machine's Box, created, running and set up: the first time takes a few minutes. */
   ensure(machine: string, note?: (text: string) => void): Promise<string> {
-    if (!this.deps.retainedId?.(machine) && this.deps.unresolvedRetention?.(machine)) {
+    if (!this.expectedReviewBoxId(machine) && this.deps.unresolvedRetention?.(machine)) {
       return Promise.reject(new Error('The previous Review Box has no verified ID.'));
     }
     // A new task must wake the Box after, not race against, an idle pause.
@@ -172,7 +179,7 @@ export class BoxMachines implements MachineProvider {
     // Set up earlier this run: just make sure it's awake.
     return previous.promise.then(async (id) => {
       const api = this.api();
-      const retained = this.deps.retainedId?.(machine);
+      const retained = this.expectedReviewBoxId(machine);
       if (retained && (await this.existingReviewBox(machine, retained)).id !== id) {
         throw new Error('The previous Box is not the retained Review Box.');
       }
@@ -196,7 +203,7 @@ export class BoxMachines implements MachineProvider {
 
   private async bringUp(machine: string, note?: (text: string) => void, cli?: AgentCli, browser = false): Promise<string> {
     const api = this.api();
-    const retained = this.deps.retainedId?.(machine);
+    const retained = this.expectedReviewBoxId(machine);
     let id = await this.boxId(machine);
     if (id) {
       const info = await api.get(id);
@@ -213,12 +220,15 @@ export class BoxMachines implements MachineProvider {
     }
     if (!id) {
       if (retained) throw new Error('The retained Review Box is missing.');
+      const admission = this.deps.beforeCreate?.(machine, api);
+      if (admission) await admission;
       this.setState(machine, 'creating');
       note?.('Creating their cloud machine (an Upstash Box)…');
       const office = this.deps.office();
       const box = await api.create({ name: boxName(office, machine), labels: boxLabels(office, machine), size: this.deps.size() });
       id = box.id;
       this.ids.set(machine, id);
+      this.deps.reviewBoxCreated?.(machine, box, api);
     }
     this.setState(machine, 'setting-up');
     const git = await this.deps.git();
@@ -499,8 +509,7 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
   }
 
   /** Pause the existing Box without running any commands in it. */
-  async pauseForReviewMove(machine: string, stillIdle: () => boolean): Promise<string> {
-    const expected = this.deps.retainedId?.(machine) ?? this.ids.get(machine);
+  async pauseForReviewMove(machine: string, expected: string, stillIdle: () => boolean): Promise<void> {
     const { api, id, office } = await this.existingReviewBox(machine, expected);
     const info = await api.get(id);
     if (!stillIdle() || this.deps.api() !== api || this.deps.office() !== office) throw new Error('The Box move was interrupted.');
@@ -508,7 +517,6 @@ git status --porcelain=v1 --untracked-files=normal`, { timeoutMs: 60_000 });
     if (info.status === 'running' || info.status === 'idle') await api.pause(id);
     await this.verifyPausedReviewBox(machine, id);
     this.setState(machine, 'paused');
-    return id;
   }
 
   /** Automatic pause for an idle cloud agent. */

@@ -103,11 +103,17 @@ export function HostSelect({ agent, id, style }: FieldProps) {
   const busy = !!agent.task || isBusy(agent);
   const canMoveLocal = supportsWorkerProfile('local', agent.profile);
   const move = async (to: MachineHost) => {
+    const keepBox = agent.profile === 'review' || agent.keepsReviewBox;
+    const body = to === 'box'
+      ? agent.keepsLocalReviewDesk || agent.profile === 'review'
+        ? 'Their local Review desk and its files stay on this computer.'
+        : 'Their local machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh in an Upstash Box of their own.'
+      : keepBox
+        ? 'Their Box and its files stay paused in Upstash. The Box still counts toward your Box limit and may incur storage charges. The next Review starts on this computer.'
+        : 'Their cloud machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh.';
     const ok = await confirmDialog({
       title: t(to === 'box' ? 'Move {name} to the cloud?' : 'Move {name} back to this computer?', { name: agent.name }),
-      body: to === 'local' && agent.profile === 'review'
-        ? t('Their Box and its files stay paused in Upstash. The Box still counts toward your Box limit and may incur storage charges. The next Review starts on this computer.')
-        : t(to === 'box' ? 'Their local machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh in an Upstash Box of their own.' : 'Their cloud machine is removed (work that isn’t on GitHub is saved to leftovers first), and their next session starts fresh.'),
+      body: t(body),
       confirm: t('Move'),
     });
     if (ok) await save(agent.id, { host: to });

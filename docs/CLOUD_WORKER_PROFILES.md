@@ -30,8 +30,14 @@ Box stays under your account, counts toward your Box limit and may incur storage
 charges. The office excludes retained Boxes from orphan cleanup.
 Moving the worker back to the cloud requires that exact paused Box on the
 connected account. A missing Box or a replacement with the same labels leaves
-the worker on this computer. Older records with no Box ID stay excluded from
-cleanup pending inspection and cannot be used to reconnect the worker.
+the worker on this computer. The local Review desk and its files remain on
+this computer while the worker is in the cloud. The office records the Box ID
+when it provisions a Review worker. An existing worker with no recorded Box ID
+cannot move on the strength of labels alone; keep that worker where it is or
+create a separate local Review worker. Older retention records with no Box ID
+stay excluded from cleanup pending inspection.
+If the current Box inventory cannot be checked, refresh it in Cloud settings
+before creating any new Boxes while a Review Box is retained.
 Switch Vercel workers back to Generic before moving them to the local computer.
 
 Review and Deploy workers do not take automatic issues, PR QA or fixes; direct

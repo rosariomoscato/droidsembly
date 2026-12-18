@@ -157,6 +157,8 @@ interface PersistedAgent {
   host?: MachineHost; // 'box': their machine is an Upstash Box (docs/cloud.md); absent: a folder on this computer
   profile?: WorkerProfile;
   profileRun?: ProfileReport;
+  reviewLocalDesk?: true; // Keep a Review desk through host and profile changes.
+  reviewBoxId?: string; // From the provider's create response, never inferred from labels.
   boxCli?: BoxCliRecord | null; // a cloud agent's live CLI in their Box, to pick up again after a restart
   needsSignIn?: boolean; // a cloud agent whose CLI waits for the manager to sign it in, in their terminal (docs/cloud.md)
   openCodeAuthRejected?: boolean; // metadata presence is not proof a rejected credential is usable, even after restart
@@ -642,6 +644,9 @@ export class Swarm {
       api: () => this.cloud.boxApi(),
       office: () => this.state.officeId,
       retainedId: machine => this.state.retainedReviewBoxes?.find(box => box.machine === machine)?.id,
+      reviewBoxId: machine => this.state.agents.find(a => a.host === 'box' && a.machine === machine)?.reviewBoxId,
+      reviewBoxCreated: (machine, box, api) => this.recordReviewBoxCreation(machine, box, api),
+      beforeCreate: (machine, api) => this.hasRetainedReviewBoxes() ? this.checkBoxCreation(machine, api) : undefined,
       unresolvedRetention: machine => this.state.retainedReviewMachines?.includes(machine) === true,
       protects: box => this.protectsReviewBox(box),
       size: () => this.state.settings.cloud.boxSize,
@@ -717,6 +722,8 @@ export class Swarm {
         agents: (loaded.agents ?? []).map((raw) => legacyAgent<PersistedAgent>(raw)).map((a) => ({
           ...a,
           machine: a.machine ?? null,
+          reviewLocalDesk: a.reviewLocalDesk === true || a.profile === 'review' ? true : undefined,
+          reviewBoxId: typeof a.reviewBoxId === 'string' && a.reviewBoxId ? a.reviewBoxId : undefined,
           legacyDeskSlug: typeof a.legacyDeskSlug === 'string' && /^[a-z0-9-]+$/.test(a.legacyDeskSlug) && a.legacyDeskSlug.endsWith(`-${a.id.slice(0, 4)}`) ? a.legacyDeskSlug : undefined,
           boxCli: a.host === 'box' ? (a.boxCli ?? null) : null,
           effort: a.effort ?? '',
@@ -1092,6 +1099,7 @@ export class Swarm {
 
   private agentView(a: PersistedAgent, withLog: boolean): AgentView {
     const rt = this.agentRt.get(a.id)!;
+    const retainedReviewBox = this.retainedReviewBox(a.id);
     return {
       id: a.id,
       name: a.name,
@@ -1109,6 +1117,8 @@ export class Swarm {
       cli: a.cli,
       host: a.host === 'box' ? 'box' : 'local',
       profile: a.profile ?? 'generic',
+      ...(a.reviewLocalDesk || a.profile === 'review' || retainedReviewBox ? { keepsLocalReviewDesk: true } : {}),
+      ...(retainedReviewBox ? { keepsReviewBox: true } : {}),
       profileRun: a.profileRun ? (({ request: _request, report: _report, plan: _plan, execution: _execution, ...view }) => view)(a.profileRun) : null,
       ...(a.host === 'box' ? { cloud: this.boxMachines.stateOf(a.machine ?? machineName(a.id)), needsSignIn: !!a.needsSignIn } : {}),
       terminal: !!rt.terminal,
@@ -1421,7 +1431,7 @@ export class Swarm {
     if (a.host === 'box' && a.machine) {
       return this.boxActivity(a, () => this.boxMachines.release(a.machine!, repo.fullName, this.port(a)));
     }
-    if (a.host !== 'box' && a.profile === 'review') {
+    if (a.host !== 'box' && (a.profile === 'review' || (a.machine && this.keepsLocalReviewDesk(a.machine)))) {
       return a.machine ? this.backend.machines.releaseReviewDesk(a.machine, repo.fullName, this.port(a), stillPreparing) : Promise.resolve();
     }
     return a.machine ? this.machinesFor(a).release(a.machine, repo.fullName, this.port(a)) : this.backend.releaseDesk(repo.fullName, this.agentSlug(a), this.port(a));
@@ -1454,6 +1464,18 @@ export class Swarm {
 
   private retainedReviewBox(agentId: string) {
     return this.state.retainedReviewBoxes?.find(box => box.agentId === agentId);
+  }
+
+  private keepsLocalReviewDesk(machine: string) {
+    return this.state.retainedReviewBoxes?.some(box => box.machine === machine) ||
+      this.state.agents.some(a => (a.machine ?? machineName(a.id)) === machine && (a.reviewLocalDesk || a.profile === 'review'));
+  }
+
+  private recordReviewBoxCreation(machine: string, box: BoxInfo, api: BoxApi) {
+    const a = this.state.agents.find(a => a.machine === machine && a.host === 'box' && a.profile === 'review');
+    if (!a || this.cloud.boxApi() !== api || !box.id || machineOfBox(box, this.state.officeId) !== machine) return;
+    a.reviewBoxId = box.id;
+    void this.writeState().catch(err => console.warn('could not save the created Review Box identity', err));
   }
 
   private protectsReviewBox(box: Pick<BoxInfo, 'id' | 'labels'>) {
@@ -1502,6 +1524,7 @@ export class Swarm {
 
   /** Remove a machine, saying where its unpushed work went; one still in use is tried again by sweepMachines. */
   private async removeMachine(machine: string, name: string | null, host: MachineHost = 'local') {
+    if (host === 'local' && this.keepsLocalReviewDesk(machine)) return;
     const r = await this.machinesFor({ host }).remove(machine).catch(() => ({ removed: false, patches: [] as string[] }));
     this.reportMachineRemoval(r, name, host);
   }
@@ -1509,7 +1532,8 @@ export class Swarm {
   /** Machines whose agents are gone (on this computer, or Boxes of this office): removed while still in use, or left by an office that stopped half-way. */
   private async sweepMachines() {
     for (const machine of await this.backend.machines.list().catch(() => [])) {
-      if (!this.state.agents.some(a => a.role !== 'ceo' && a.host !== 'box' && (a.machine ?? machineName(a.id)) === machine)) {
+      if (!this.keepsLocalReviewDesk(machine) &&
+          !this.state.agents.some(a => a.role !== 'ceo' && a.host !== 'box' && (a.machine ?? machineName(a.id)) === machine)) {
         await this.removeMachine(machine, null);
       }
     }
@@ -2127,8 +2151,13 @@ export class Swarm {
       };
       const r = await this.backend.sweepDesks(repo.fullName, keep);
       for (const a of agents) if (a.machine && this.state.agents.includes(a)) {
-        const sweep = () => this.machinesFor(a).sweep(a.machine!, repo.fullName, keep.branches);
-        r.branches += await (a.host === 'box' ? this.boxActivity(a, sweep) : sweep()).catch(() => 0);
+        const machine = a.machine;
+        if (a.host === 'box') {
+          r.branches += await this.boxActivity(a, () => this.boxMachines.sweep(machine, repo.fullName, keep.branches)).catch(() => 0);
+        } else if (!this.keepsLocalReviewDesk(machine)) {
+          r.branches += await this.backend.machines.sweep(machine, repo.fullName, keep.branches,
+            () => a.host !== 'box' && this.state.agents.includes(a) && !this.keepsLocalReviewDesk(machine)).catch(() => 0);
+        }
       }
       const desks = r.desks + r.folders;
       const saved = r.patches.length ? ` (${r.patches.length} patch${r.patches.length === 1 ? '' : 'es'} saved to ${path.dirname(r.patches[0])})` : '';
@@ -2594,6 +2623,7 @@ export class Swarm {
       machine: machineName(id),
       ...(host === 'box' ? { host } : {}),
       ...(profile !== 'generic' ? { profile } : {}),
+      ...(profile === 'review' ? { reviewLocalDesk: true } : {}),
       status: 'idle',
       issueNumber: null,
       issueTitle: null,
@@ -2636,6 +2666,8 @@ export class Swarm {
     if (want === 'local') return 'local';
     const why = !this.cloud.boxApi()
       ? 'Cloud agents need your Upstash Box API key first: Settings → Cloud agents.'
+      : this.hasRetainedReviewBoxes() && (!this.cloud.countedBoxes() || this.cloud.view().keyError)
+        ? `Verify the current account inventory in Settings → Cloud agents before creating another Box. The Box limit (${this.state.settings.cloud.boxLimit}) cannot be checked.`
       : !this.boxRoom(moving)
           ? `Your Upstash plan's Box limit (${this.state.settings.cloud.boxLimit}) is reached. Raise it in Settings → Cloud agents if your plan allows more, or delete Boxes you don't need.`
           : null;
@@ -2648,22 +2680,28 @@ export class Swarm {
   private boxRoom(moving?: PersistedAgent) {
     const agents = this.state.agents.filter((a) => a.host === 'box' && a !== moving);
     const retained = this.state.retainedReviewBoxes ?? [];
-    const legacy = this.state.retainedReviewMachines ?? [];
     const counted = this.cloud.countedBoxes();
     const limit = this.state.settings.cloud.boxLimit;
-    if (!retained.length && !legacy.length) return Math.max(counted?.length ?? 0, agents.length) < limit;
-    if (counted) {
-      const pending = agents.filter(a => {
-        const bound = this.retainedReviewBox(a.id);
-        const machine = a.machine ?? machineName(a.id);
-        return !counted.some(box => (!bound || bound.id === box.id) && machineOfBox(box, this.state.officeId) === machine);
-      });
-      return counted.length + pending.length < limit;
+    if (!this.hasRetainedReviewBoxes()) return Math.max(counted?.length ?? 0, agents.length) < limit;
+    if (!counted || this.cloud.view().keyError) return false;
+    const pending = agents.filter(a => {
+      const id = retained.find(box => box.agentId === a.id)?.id ?? a.reviewBoxId;
+      const machine = a.machine ?? machineName(a.id);
+      return !counted.some(box => (!id || id === box.id) && machineOfBox(box, this.state.officeId) === machine);
+    });
+    return counted.length + pending.length < limit;
+  }
+
+  private hasRetainedReviewBoxes() {
+    return !!(this.state.retainedReviewBoxes?.length || this.state.retainedReviewMachines?.length);
+  }
+
+  private async checkBoxCreation(machine: string, api: BoxApi) {
+    await this.cloud.count();
+    const a = this.state.agents.find(a => a.host === 'box' && a.machine === machine);
+    if (!a || this.stopping || this.cloud.boxApi() !== api || !this.boxRoom(a)) {
+      throw new Error('Box creation requires a verified inventory and room under the Box limit.');
     }
-    const machines = new Set(agents.map(a => a.machine ?? machineName(a.id)));
-    const ids = new Set(retained.filter(box => !agents.some(a => a.id === box.agentId)).map(box => box.id));
-    const unresolved = legacy.filter(machine => !machines.has(machine) && !retained.some(box => box.machine === machine));
-    return agents.length + ids.size + new Set(unresolved).size < limit;
   }
 
   /** Create and set up a new cloud agent's Box in the background, so their first task doesn't wait for it. */
@@ -2706,6 +2744,7 @@ export class Swarm {
     this.agentRt.get(a.id)?.terminal?.releaseIdle?.(); // a CLI still waiting at its prompt stays where it was
     if (a.machine) void this.removeMachine(a.machine, a.name, from);
     this.finishAgentMove(a, host);
+    if (host === 'local') delete a.reviewBoxId;
     if (host === 'box') this.bringUpBox(a);
   }
 
@@ -2729,12 +2768,15 @@ export class Swarm {
         !!machine && !['creating', 'setting-up'].includes(this.boxMachines.stateOf(machine));
     };
     if (!machine || !api || !idle()) throw new HttpError(409, 'Connect the Box account and wait for Review work and Box operations to finish before moving.');
+    const existing = this.retainedReviewBox(a.id);
+    const id = existing?.id ?? a.reviewBoxId;
+    if (!id || (to === 'box' && !existing) || (existing && existing.machine !== machine)) {
+      throw new HttpError(409, 'The previous Box has no verified ID. Keep this worker on its current host or create a separate local Review worker.');
+    }
     this.issuePreparations.add(a.id);
     const moving = Promise.resolve().then(async () => {
       if (!idle()) throw new Error('Move interrupted');
-      const existing = this.retainedReviewBox(a.id);
-      const id = to === 'local' ? await this.boxMachines.pauseForReviewMove(machine, idle) : existing?.id;
-      if (!id || (existing && existing.machine !== machine)) throw new Error('Missing verified Box identity');
+      if (to === 'local') await this.boxMachines.pauseForReviewMove(machine, id, idle);
       const retained = { agentId: a.id, machine, id };
       await this.writeState(() => this.writeStateFile({
         project: () => ({
@@ -2767,7 +2809,6 @@ export class Swarm {
     }
     this.noteAgentMove(a, to);
     if (to === 'box' && !this.stopping) {
-      void this.removeMachine(machine, a.name);
       this.bringUpBox(a);
     } else if (to === 'local') {
       this.appendLog(a, [{ kind: 'system', text: 'The previous Box is paused and retained with its files.' }]);
@@ -3140,6 +3181,7 @@ export class Swarm {
       this.moveAgent(a, patch.host);
     }
     if (patch.profile !== undefined) {
+      if (a.profile === 'review' || patch.profile === 'review') a.reviewLocalDesk = true;
       a.profile = patch.profile as WorkerProfile;
       delete a.profileRun;
       a.sessionId = null;
@@ -5828,7 +5870,8 @@ export class Swarm {
         if (!repo) continue;
         const name = `${a.name}'s desk on ${repo.fullName}`;
         const trim = a.machine ? (idle: () => boolean) => this.machinesFor(a).trimDesk(a.machine!, repo.fullName, idle) : (idle: () => boolean) => this.backend.trimDesk(repo.fullName, this.agentSlug(a), idle);
-        desks.push({ key: a.id, name, endedAt: a.endedAt, busy: () => this.deskBusy(a), trim });
+        desks.push({ key: a.id, name, endedAt: a.endedAt, busy: () =>
+          this.deskBusy(a) || !!(a.host !== 'box' && a.machine && this.keepsLocalReviewDesk(a.machine)), trim });
       }
       for (const repo of this.state.repos) {
         const busy = () => !this.state.repos.includes(repo) || this.previews.active(repo);
