@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import * as exec from './exec.ts';
-import { MACHINES_DIR, machineDesk, prepareMachineReviewDesk, setLocalPath } from './workspace.ts';
+import { MACHINES_DIR, machineDesk, prepareMachineDesk, prepareMachineReviewDesk, setLocalPath, verifyMachineReviewDesk } from './workspace.ts';
 
 const repo = 'test/local-review';
 let source: { root: string; main: string; commit: string; localCommit: string };
@@ -149,21 +149,78 @@ it('refuses a worktree belonging to a different clone', { timeout: 25_000 }, asy
   expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
 });
 
-it('does not populate a worktree registered independently in the same clone', { timeout: 25_000 }, async () => {
-  const f = fixture('external-registration');
+it.each(['unpopulated', 'populated', 'initializing', 'missing-link'])('preserves an unattributable %s registration in the same clone', { timeout: 25_000 }, async mode => {
+  const f = fixture(`external-${mode}`);
   const git = exec.git;
   const external = vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
     if (args.includes('worktree') && args.includes('add')) {
-      await git(['worktree', 'add', '--no-checkout', '-b', 'swarm/profile-external', f.cwd, source.commit], opts);
+      await git(['worktree', 'add',
+        ...(mode === 'populated' ? [] : ['--no-checkout']),
+        ...(mode === 'initializing' ? ['--lock', '--reason', 'initializing'] : []),
+        '-b', 'swarm/profile-external', f.cwd, source.commit], opts);
       throw new Error('external registration won the race');
     }
     return git(args, opts);
   });
   await expect(f.prep()).rejects.toThrow('external registration');
   external.mockRestore();
-  await expect(f.prep()).rejects.toThrow('no index or verifiable registration');
-  expect(await f.g(['symbolic-ref', '--short', 'HEAD'])).toBe('swarm/profile-external');
-  expect(await fs.readdir(f.cwd)).toEqual(['.git']);
+  const gitDir = await f.g(['rev-parse', '--absolute-git-dir']);
+  const snapshot = async () => Promise.all((await fs.readdir(gitDir, { recursive: true })).sort()
+    .map(async name => {
+      const file = path.join(gitDir, name);
+      return [name, (await fs.lstat(file)).isDirectory() ? null : await fs.readFile(file)];
+    }));
+  const before = await snapshot();
+  if (mode === 'missing-link') await fs.unlink(path.join(f.cwd, '.git'));
+  const commands = vi.spyOn(exec, 'git');
+  await expect(f.prep()).rejects.toThrow(mode === 'missing-link' ? 'incomplete Git registration' : 'no verifiable app registration or ownership');
+  expect(commands.mock.calls.every(([args]) =>
+    !args.some(arg => ['prune', 'repair', 'remove', 'unlock', 'checkout', 'read-tree', 'fetch'].includes(arg)))).toBe(true);
+  expect(await snapshot()).toEqual(before);
+  expect(await f.inClone(['rev-parse', 'swarm/profile-external'])).toBe(source.commit);
+  if (mode === 'populated') {
+    expect(await f.g(['symbolic-ref', '--short', 'HEAD'])).toBe('swarm/profile-external');
+    expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
+    await expect(verifyMachineReviewDesk(f.machine, repo, 'swarm/profile-external', source.commit))
+      .rejects.toThrow('no verifiable app registration or ownership');
+  }
+});
+
+it('converts an app-created Generic desk and keeps its files and branch', { timeout: 25_000 }, async () => {
+  const f = fixture('owned-generic');
+  const generic = 'swarm/issue-1-generic';
+  await prepareMachineDesk(f.machine, repo, { defaultBranch: 'main' }, generic);
+  const file = path.join(f.cwd, 'stay.cache');
+  await fs.writeFile(file, 'kept on conversion');
+  expect(await f.prep()).toEqual({ cwd: f.cwd, commit: source.commit });
+  expect(await f.g(['rev-parse', generic])).toBe(source.localCommit);
+  expect(await fs.readFile(file, 'utf8')).toBe('kept on conversion');
+});
+
+it('recovers a populated registration and starts the next Review at the advanced remote default', { timeout: 25_000 }, async () => {
+  const f = fixture('populated-retry');
+  const git = exec.git;
+  const interrupted = vi.spyOn(exec, 'git').mockImplementation(async (args, opts) => {
+    const result = await git(args, opts);
+    if (args.includes('read-tree')) throw new Error('simulated exit after population');
+    return result;
+  });
+  await expect(f.prep()).rejects.toThrow('simulated exit after population');
+  interrupted.mockRestore();
+  expect(await fs.readFile(path.join(f.cwd, 'app.txt'), 'utf8')).toBe('original');
+  const origin = path.join(source.root, 'origin.git');
+  const remote = (args: string[]) => git(args, { cwd: origin });
+  const tree = await remote(['rev-parse', `${source.commit}^{tree}`]);
+  const advanced = await remote(['-c', 'user.name=Review fixture', '-c', 'user.email=review@example.test',
+    'commit-tree', tree, '-p', source.commit, '-m', 'Advance remote default']);
+  await remote(['update-ref', 'refs/heads/review-default', advanced, source.commit]);
+  try {
+    expect(await f.prep('swarm/profile-after-restart')).toEqual({ cwd: f.cwd, commit: advanced });
+    expect(await f.g(['rev-parse', f.branch])).toBe(source.commit);
+    expect(await f.inClone(['worktree', 'list', '--porcelain'])).not.toContain('locked');
+  } finally {
+    await remote(['update-ref', 'refs/heads/review-default', source.commit, advanced]);
+  }
 });
 
 it.each(['interruption', 'cancellation'])('recovers after %s immediately after registration', { timeout: 25_000 }, async mode => {
