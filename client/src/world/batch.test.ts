@@ -73,6 +73,78 @@ describe('instanced batches', () => {
     expect(at(boxes, 0).elements[12]).toBe(2);
   });
 
+  it('only invalidates the colour buffer when the packed visible RGB values change', () => {
+    const { scene, set, stand } = office();
+    const solid = look(box);
+    const group = new THREE.Group();
+    scene.add(group);
+    const black = new THREE.Color(0, 0, 0);
+    const first = new THREE.Color(0.1, 0.2, 0.3);
+    const second = new THREE.Color(0.4, 0.5, 0.6);
+    const changed = new THREE.Color(0.1, 0.25, 0.3);
+    const slotBlack = set.add(solid, stand(scene, 0), black);
+    const [mesh] = batchMeshes(set);
+    const colorBuffer = mesh.instanceColor!;
+    const sync = () => {
+      scene.updateMatrixWorld();
+      set.sync();
+    };
+    const expectSlots = (batch: THREE.InstancedMesh, slots: [number, THREE.Color][]) => {
+      expect(batch.count).toBe(slots.length);
+      expect(slots.map((_, i) => at(batch, i).elements[12])).toEqual(slots.map(([x]) => x));
+      const components = slots.flatMap(([, rgb]) => rgb.toArray());
+      expect(Array.from(batch.instanceColor!.array.slice(0, components.length))).toEqual(Array.from(new Float32Array(components)));
+    };
+
+    sync();
+    expect(colorBuffer.version).toBe(0); // a new buffer is already black
+    expectSlots(mesh, [[0, black]]);
+    const slotFirst = set.add(solid, stand(group, 1), first);
+    set.add(solid, stand(scene, 2), second);
+    sync();
+    expect(colorBuffer.version).toBe(1); // two changed slots, one invalidation
+    expectSlots(mesh, [[0, black], [1, first], [2, second]]);
+
+    slotFirst.setColor(new THREE.Color(0.1 + Number.EPSILON, 0.2, 0.3)); // same Float32 RGB
+    for (let frame = 1; frame <= 3; frame++) {
+      group.position.x = frame;
+      sync();
+    }
+    expect(colorBuffer.version).toBe(1);
+    expectSlots(mesh, [[0, black], [4, first], [2, second]]);
+
+    slotFirst.setColor(changed);
+    sync();
+    expect(colorBuffer.version).toBe(2);
+    expectSlots(mesh, [[0, black], [4, changed], [2, second]]);
+    group.visible = false;
+    sync();
+    expect(colorBuffer.version).toBe(3);
+    expectSlots(mesh, [[0, black], [2, second]]);
+    group.visible = true;
+    sync();
+    expect(colorBuffer.version).toBe(4);
+    expectSlots(mesh, [[0, black], [4, changed], [2, second]]);
+    slotBlack.remove(); // the last slot moves to index zero
+    sync();
+    expect(colorBuffer.version).toBe(5);
+    expectSlots(mesh, [[2, second], [4, changed]]);
+
+    const added: [number, THREE.Color][] = [];
+    for (let i = 0; i < 15; i++) {
+      const x = 10 + i;
+      added.push([x, first]);
+      set.add(solid, stand(scene, x), first);
+    }
+    const [grown] = batchMeshes(set);
+    expect(grown).not.toBe(mesh);
+    sync();
+    expect(grown.instanceColor!.version).toBe(1);
+    expectSlots(grown, [[2, second], [4, changed], ...added]);
+    sync();
+    expect(grown.instanceColor!.version).toBe(1);
+  });
+
   it('grow past their first size, and outline only the parts near the camera', () => {
     const { scene, set, stand } = office();
     const inked = look(box, { outline: 0.018, crease: Math.PI });
