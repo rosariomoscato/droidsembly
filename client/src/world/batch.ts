@@ -61,6 +61,14 @@ interface Slot {
   color: THREE.Color;
 }
 
+// Keep slot colours at buffer precision so sync can compare them without rounding every frame.
+function bufferColor(color: THREE.Color) {
+  color.r = Math.fround(color.r);
+  color.g = Math.fround(color.g);
+  color.b = Math.fround(color.b);
+  return color;
+}
+
 /** Shown when it and every group above it are (the stand-in itself is never drawn, so its own flag doesn't count). */
 function shown(obj: THREE.Object3D) {
   let p = obj.parent;
@@ -147,7 +155,8 @@ class Batch {
   sync(eye: THREE.Vector3 | null, range2: number) {
     const m = this.mesh;
     const mats = m.instanceMatrix.array as Float32Array;
-    const cols = m.instanceColor!.array as Float32Array;
+    const colors = m.instanceColor!;
+    const cols = colors.array as Float32Array;
     const o = this.outline;
     const omats = o ? (o.instanceMatrix.array as Float32Array) : null;
     const morph = m.morphTexture ? (m.morphTexture.image.data as Float32Array) : null;
@@ -155,15 +164,21 @@ class Batch {
     const relative = this.look.geometry.morphTargetsRelative;
     let n = 0;
     let k = 0;
+    let colorsChanged = false;
     // The weights only go up to the GPU (a texture upload) when one changed or the instances moved round.
     let morphed = false;
     for (const s of this.slots) {
       if (!shown(s.obj)) continue;
       const e = s.obj.matrixWorld.elements;
       mats.set(e, n * 16);
-      cols[n * 3] = s.color.r;
-      cols[n * 3 + 1] = s.color.g;
-      cols[n * 3 + 2] = s.color.b;
+      const offset = n * 3;
+      const { r, g, b } = s.color;
+      if (!Object.is(cols[offset], r) || !Object.is(cols[offset + 1], g) || !Object.is(cols[offset + 2], b)) {
+        cols[offset] = r;
+        cols[offset + 1] = g;
+        cols[offset + 2] = b;
+        colorsChanged = true;
+      }
       if (morph) {
         // as InstancedMesh.setMorphAt writes them: the base weight, then each target's
         const w = (s.obj as THREE.Mesh).morphTargetInfluences;
@@ -186,7 +201,7 @@ class Batch {
     }
     m.count = n;
     m.instanceMatrix.needsUpdate = true;
-    m.instanceColor!.needsUpdate = true;
+    if (colorsChanged) colors.needsUpdate = true;
     if (m.morphTexture && (morphed || n !== this.morphN)) m.morphTexture.needsUpdate = true;
     this.morphN = n;
     if (o) {
@@ -227,11 +242,11 @@ export class BatchSet {
       batch = new Batch(l, this, this.materials);
       this.batches.set(l.key, batch);
     }
-    const slot: Slot = { obj, color: new THREE.Color(color) };
+    const slot: Slot = { obj, color: bufferColor(new THREE.Color(color)) };
     batch.add(slot);
     const b = batch;
     return {
-      setColor: (c) => void slot.color.set(c),
+      setColor: (c) => void bufferColor(slot.color.set(c)),
       remove: () => b.remove(slot),
     };
   }
