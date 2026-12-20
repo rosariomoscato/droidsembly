@@ -20,7 +20,7 @@ export interface MachineProvider {
   /** Free disk space on an idle worktree (node_modules, build output); null when there's none or it's busy. */
   trimDesk(machine: string, fullName: string, stillIdle: () => boolean): Promise<DeskTrim | null>;
   /** Delete finished swarm/qa branches in the agent's clone that nothing in `keep` names; returns how many went. */
-  sweep(machine: string, fullName: string, keep: string[]): Promise<number>;
+  sweep(machine: string, fullName: string, keep: string[], stillAllowed?: () => boolean): Promise<number>;
   /** Remove the machine; work on no remote branch is saved to leftovers first. removed: false while it's in use. */
   remove(machine: string): Promise<{ removed: boolean; patches: string[] }>;
   /** The machines that exist. */
@@ -35,10 +35,19 @@ export interface MachineProvider {
 export const machineName = (agentId: string) => agentId.replace(/[^a-z0-9]/gi, '').slice(0, 8).toLowerCase() || 'agent';
 
 /** Machines as folders on this computer. `keep`: the office's own processes, which releasing a machine never stops. */
-export function localMachines(keep: () => OfficeProcesses): MachineProvider {
+export interface LocalMachineProvider extends MachineProvider {
+  prepareReviewDesk(machine: string, fullName: string, branch: string, stillPreparing: () => boolean): Promise<{ cwd: string; commit: string }>;
+  verifyReviewDesk(machine: string, fullName: string, branch: string, commit: string): Promise<void>;
+  releaseReviewDesk(machine: string, fullName: string, port: number, stillPreparing?: () => boolean): Promise<void>;
+}
+
+export function localMachines(keep: () => OfficeProcesses): LocalMachineProvider {
   return {
     deskDir: (machine, fullName) => workspace.machineDesk(machine, fullName),
     prepareDesk: (machine, fullName, base, branch, note) => workspace.prepareMachineDesk(machine, fullName, base, branch, note),
+    prepareReviewDesk: workspace.prepareMachineReviewDesk,
+    verifyReviewDesk: workspace.verifyMachineReviewDesk,
+    releaseReviewDesk: (machine, fullName, port, stillPreparing) => workspace.releaseMachineReviewDesk(machine, fullName, port, keep(), stillPreparing),
     env: (machine) => {
       const tmp = workspace.machineTmp(machine);
       fs.mkdirSync(tmp, { recursive: true });
@@ -46,7 +55,7 @@ export function localMachines(keep: () => OfficeProcesses): MachineProvider {
     },
     release: (machine, fullName, port) => workspace.releaseMachine(machine, fullName, port, keep()),
     trimDesk: (machine, fullName, stillIdle) => workspace.trimMachineDesk(machine, fullName, stillIdle),
-    sweep: (machine, fullName, keepBranches) => workspace.sweepMachine(machine, fullName, keepBranches),
+    sweep: workspace.sweepMachine,
     remove: (machine) => workspace.removeMachine(machine),
     list: () => workspace.listMachines(),
     exists: async (machine, fullName) => fs.existsSync(workspace.machineDesk(machine, fullName)),

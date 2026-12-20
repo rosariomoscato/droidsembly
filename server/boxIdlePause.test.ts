@@ -8,7 +8,8 @@ function fixture() {
   const pause = vi.fn(async (_machine: string, _stillIdle?: () => boolean) => undefined);
   const swarm = Object.assign(Object.create(Swarm.prototype), {
     state: { agents: [a], qa: [] }, quotaWaiting: new Set(), agentRt: new Map(),
-    boxMachines: { pause }, finishingAgents: new Map(), pausingAgents: new Set(), save: vi.fn(), emitAgent: vi.fn(), appendLog: vi.fn(),
+    boxMachines: { pause }, finishingAgents: new Map(), pausingAgents: new Set(), movingReviewAgents: new Map(),
+    save: vi.fn(), emitAgent: vi.fn(), appendLog: vi.fn(),
   });
   return { a, pause, swarm };
 }

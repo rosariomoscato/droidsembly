@@ -5,6 +5,7 @@ import { PhoneAccess } from './PhoneAccess';
 import { OpenCodeModelPicker, OpenCodeVariantSelect } from './OpenCodeModelPicker';
 import { api } from '../api';
 import { WorkerProfileSelect } from './WorkerProfileSelect';
+import { supportsWorkerProfile } from '../../../shared/workerProfiles';
 import { PreviewPill, PreviewSettings } from './AppViewer';
 import { agentsOnRepo, pendingRequests, useStore, type ManagerTab } from '../store';
 import { CEO_ID, DEFAULT_MAX_AGENTS, FLOOR_SEATS, type AgentCli, type EffortLevel, type OfficeUpdateView, type RepoView } from '../../../shared/types';
@@ -404,7 +405,8 @@ function AddAgent({ repo, size }: { repo: RepoView; size: number }) {
   const clis = useStore((s) => s.clis);
   const [draft, setDraft] = useState<NewAgent>(NO_SETUP);
   const [busy, setBusy] = useState(false);
-  const cloud = (draft.host || settings.cloud.machineKind) === 'box';
+  const host = draft.host || settings.cloud.machineKind;
+  const cloud = host === 'box';
   const terminal = cloud || settings.runtime === 'terminal';
   const cli = terminal ? draft.cli || settings.defaultCli : 'claude';
   const full = size >= settings.maxAgents;
@@ -412,7 +414,7 @@ function AddAgent({ repo, size }: { repo: RepoView; size: number }) {
   const add = () => {
     setBusy(true);
     const { name, ...setup } = draft;
-    void attempt(() => api.hireAgent(repo.id, { ...setup, name: name.trim() || undefined }))
+    void attempt(() => api.hireAgent(repo.id, { ...setup, profile: supportsWorkerProfile(host, setup.profile) ? setup.profile : 'generic', name: name.trim() || undefined }))
       .then((a) => a && setDraft(NO_SETUP))
       .finally(() => setBusy(false));
   };
@@ -440,10 +442,13 @@ function AddAgent({ repo, size }: { repo: RepoView; size: number }) {
           </option>
         ))}
       </select>}
-      <label className="field"><span><T>Works on</T></span><select aria-label={t('New agent’s host')} value={draft.host ?? ''} onChange={e => edit({ host: e.target.value as 'box' | 'local' | '', profile: 'generic' })}>
+      <label className="field"><span><T>Works on</T></span><select aria-label={t('New agent’s host')} value={draft.host ?? ''} onChange={e => {
+        const nextHost = e.target.value as 'box' | 'local' | '';
+        edit({ host: nextHost, profile: supportsWorkerProfile(nextHost || settings.cloud.machineKind, draft.profile) ? draft.profile : 'generic' });
+      }}>
         <option value="">{t('(default)')}</option><option value="local">{t('🖥️ This computer')}</option><option value="box">☁️ Upstash Box</option>
       </select></label>
-      {cloud && <WorkerProfileSelect value={draft.profile} onChange={profile => edit({ profile })} />}
+      <WorkerProfileSelect host={host} value={draft.profile} onChange={profile => edit({ profile })} />
       <span title={full ? t('Floor {floor} has its most agents ({count}): change it in Settings → Most agents per floor', { floor: repo.floor, count: settings.maxAgents }) : undefined}>
         <button className="btn btn-small btn-good" disabled={busy || full} onClick={add}>
           <T>+ Agent</T>

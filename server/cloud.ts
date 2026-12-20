@@ -151,6 +151,8 @@ export interface CloudDeps {
   office: () => string;
   /** The machines that have an agent (a Box of this office for any other machine is an orphan). */
   machines: () => Set<string>;
+  /** Boxes retained by exact ID, or temporarily quarantined while legacy ownership is unresolved. */
+  protects?: (box: BoxInfo) => boolean;
   changed: (view: CloudView) => void;
   log: (line: string) => void;
 }
@@ -162,6 +164,7 @@ export class Cloud {
   private gh = '';
   private ghAt = 0;
   private boxes: CloudView['boxes'] = null;
+  private inventory: BoxInfo[] | null = null;
 
   constructor(private deps: CloudDeps) {}
 
@@ -175,6 +178,11 @@ export class Cloud {
   /** The Box API, or null while no key is saved. */
   boxApi(): BoxApi | null {
     return this.api;
+  }
+
+  /** Latest successful inventory on this connection, if it has been counted. */
+  countedBoxes(): readonly BoxInfo[] | null {
+    return this.inventory;
   }
 
   private claudeToken = () => (officeEnv(this.deps.env, 'CUBEFARM_CLAUDE_TOKEN') ?? '').trim();
@@ -232,6 +240,8 @@ export class Cloud {
       }
       this.api = api;
     } else this.api = null;
+    this.boxes = null;
+    this.inventory = null;
     this.secrets.upstashBoxKey = key || undefined;
     this.keyError = null;
     await mergeSecrets(this.deps.secretsFile, { upstashBoxKey: key || undefined });
@@ -266,25 +276,31 @@ export class Cloud {
 
   /** The account's Boxes, counted for Settings and the Box limit. */
   async count(strict = false): Promise<BoxInfo[]> {
-    if (!this.api) {
+    const api = this.api;
+    if (!api) {
       this.boxes = null;
+      this.inventory = null;
       return [];
     }
     try {
-      const all = await this.api.list();
+      const all = await api.list();
+      if (this.api !== api) return [];
       const office = this.deps.office();
       const machines = this.deps.machines();
       const ours = all.filter((b) => b.status !== 'deleted' && machineOfBox(b, office) !== null);
+      this.inventory = all.filter(b => b.status !== 'deleted');
       this.boxes = {
-        total: all.filter((b) => b.status !== 'deleted').length,
+        total: this.inventory.length,
         running: ours.filter((b) => b.status === 'running' || b.status === 'idle' || b.status === 'creating').length,
         paused: ours.filter((b) => b.status === 'paused').length,
-        orphans: ours.filter((b) => !machines.has(machineOfBox(b, office) ?? '')).length,
+        orphans: ours.filter((b) => !machines.has(machineOfBox(b, office) ?? '') && !this.deps.protects?.(b)).length,
       };
       this.keyError = null;
       this.emit();
       return all;
     } catch (err) {
+      if (this.api !== api) return [];
+      this.inventory = null;
       this.keyError = (err as Error).message;
       this.emit();
       if (strict) return [];
@@ -294,19 +310,21 @@ export class Cloud {
 
   /** POST /api/cloud/orphans: delete this office's Boxes whose agent is gone. */
   async deleteOrphans(): Promise<{ deleted: number; unconfirmed: number }> {
-    if (!this.api) throw new HttpError(400, 'Save your Upstash Box API key first.');
+    const api = this.api;
+    if (!api) throw new HttpError(400, 'Save your Upstash Box API key first.');
     const office = this.deps.office();
     const machines = this.deps.machines();
     const doomed = (await this.count()).filter((b) => {
       const machine = machineOfBox(b, office);
-      return b.status !== 'deleted' && machine !== null && !machines.has(machine);
+      return b.status !== 'deleted' && machine !== null && !machines.has(machine) && !this.deps.protects?.(b);
     });
     let deleted = 0, unconfirmed = 0;
     for (const b of doomed) {
       const machine = machineOfBox(b, this.deps.office());
-      if (machine === null || this.deps.office() !== office || this.deps.machines().has(machine)) continue;
+      if (this.api !== api || this.deps.office() !== office) break;
+      if (machine === null || this.deps.machines().has(machine) || this.deps.protects?.(b)) continue;
       try {
-        if (await removeBoxVerified(this.api, b.id)) deleted++;
+        if (await removeBoxVerified(api, b.id)) deleted++;
         else unconfirmed++;
       } catch { unconfirmed++; }
     }

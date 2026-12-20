@@ -7,7 +7,7 @@ import { QuotaGate, type QuotaWindow } from './quotaGate.ts';
 import { openCodeModelRef } from '../shared/opencodeModels.ts';
 import { connectionArgs, type OpenCodeConnections } from '../shared/opencodeConnections.ts';
 import { analysisPrompt } from './analysisPrompt.ts';
-import { genericWorker, isWorkerProfile, type ProfileReport, type WorkerProfile } from '../shared/workerProfiles.ts';
+import { genericWorker, isWorkerProfile, supportsWorkerProfile, type ProfileReport, type WorkerProfile } from '../shared/workerProfiles.ts';
 import { deploymentPlan, PROFILE_REPORT_MAX, PROFILE_VERSION, profileApproval, profilePrompt, profileRequest, profileSystem } from './workerProfiles.ts';
 import { communicationInstructions, languageOf } from '../shared/i18n.ts';
 import type { WebSocket } from 'ws';
@@ -17,8 +17,8 @@ import { BoxMachines } from './boxMachines.ts';
 import type { BoxCliRecord, BoxTarget } from './boxCli.ts';
 import type { BoxSignIn, ReconnectedCli } from './cliRunner.ts';
 import { boxLinkedDir } from './boxScripts.ts';
-import { CloudError } from './box.ts';
-import { Cloud, officeId, redact } from './cloud.ts';
+import { CloudError, type BoxApi, type BoxInfo } from './box.ts';
+import { Cloud, machineOfBox, officeId, redact } from './cloud.ts';
 import type { PrDetails } from './github.ts';
 import { defaultProjectsDir, DESK_SWEEP_INTERVAL_MS, HOME_DIR, LOG_BUFFER, SCHEDULER_INTERVAL_MS, STATE_FILE, SYNC_INTERVAL_MS, VERSION } from './config.ts';
 import { askedFor, ceoJobPrompt, ceoSystemPrompt, checkCloseIssue, createOfficeTools, floorCapacity, IssueCap, jobLabel, NOT_ASKED, planDependencies, plannedSize, scalePlan, type CeoJob, type OfficeTools, type TeamNow } from './ceo.ts';
@@ -157,6 +157,8 @@ interface PersistedAgent {
   host?: MachineHost; // 'box': their machine is an Upstash Box (docs/cloud.md); absent: a folder on this computer
   profile?: WorkerProfile;
   profileRun?: ProfileReport;
+  reviewLocalDesk?: true; // Keep a Review desk through host and profile changes.
+  reviewBoxId?: string; // From the provider's create response, never inferred from labels.
   boxCli?: BoxCliRecord | null; // a cloud agent's live CLI in their Box, to pick up again after a restart
   needsSignIn?: boolean; // a cloud agent whose CLI waits for the manager to sign it in, in their terminal (docs/cloud.md)
   openCodeAuthRejected?: boolean; // metadata presence is not proof a rejected credential is usable, even after restart
@@ -229,8 +231,19 @@ interface HeldIssue {
   pr: number;
 }
 
+interface RetainedReviewBox {
+  agentId: string;
+  machine: string;
+  id: string;
+}
+
 interface Persisted {
   agentDefaultsVersion: 1;
+  retainedReviewBoxes?: RetainedReviewBox[];
+  /** Local Review machines that stay in place after their worker leaves. */
+  preservedReviewDesks?: string[];
+  /** Older candidates wrote only machine names. Quarantine those until ownership is resolved. */
+  retainedReviewMachines?: string[];
   aiUsage?: AiUsageObservation[];
   aiResources?: Record<string, { resource: AiResource; configuredModel: string; host?: string; at: number }>;
   aiQuotas?: Record<string, QuotaWindow>;
@@ -347,6 +360,7 @@ const slugify = (s: string) =>
     .slice(0, 40) || 'agent';
 
 const BUSY: AgentStatus[] = ['preparing', 'working'];
+const PRESERVED_REVIEW_DESK = 'This worker has a preserved Review desk. Use a separate Generic worker for issues and PRs.';
 const FREE: AgentStatus[] = ['idle', 'done'];
 // An agent whose session failed sits out this long before taking new work, so a broken setup can't burn through the queue.
 const ERROR_COOLDOWN_MS = 2 * 60_000;
@@ -573,6 +587,9 @@ export class Swarm {
   private boxMachines: BoxMachines;
   private finishingAgents = new Map<string, number>();
   private pausingAgents = new Set<string>();
+  private movingReviewAgents = new Map<string, Promise<void>>();
+  private boxActivities = new Map<string, number>();
+  private changingCloudKey = false;
   /** Cloud agents waiting for a sign-in in their terminal (holdForSignIn), by agent id. */
   private signIns = new Map<string, SignIn>();
   private toldStuck = new Set<string>(); // `${agentId}:${endedAt}`: agents in an error the manager was notified about
@@ -620,13 +637,21 @@ export class Swarm {
       boxes: (key) => backend.cloud.boxes(key),
       ghToken: () => backend.cloud.ghToken(),
       office: () => this.state.officeId,
-      machines: () => new Set(this.state.agents.filter((a) => a.host === 'box' && a.machine).map((a) => a.machine!)),
+      machines: () => new Set(this.state.agents
+        .filter(a => a.host === 'box' && a.machine && !this.retainedReviewBox(a.id)).map(a => a.machine!)),
+      protects: (box) => this.protectsReviewBox(box),
       changed: (cloud) => this.broadcast({ type: 'cloud', cloud }),
       log: (line) => console.warn(line),
     });
     this.boxMachines = new BoxMachines({
       api: () => this.cloud.boxApi(),
       office: () => this.state.officeId,
+      retainedId: machine => this.state.retainedReviewBoxes?.find(box => box.machine === machine)?.id,
+      reviewBoxId: machine => this.state.agents.find(a => a.host === 'box' && a.machine === machine)?.reviewBoxId,
+      reviewBoxCreated: (machine, box, api) => this.recordReviewBoxCreation(machine, box, api),
+      beforeCreate: (machine, api) => this.hasRetainedReviewBoxes() ? this.checkBoxCreation(machine, api) : undefined,
+      unresolvedRetention: machine => this.state.retainedReviewMachines?.includes(machine) === true,
+      protects: box => this.protectsReviewBox(box),
       size: () => this.state.settings.cloud.boxSize,
       versions: boxVersions(),
       cli: (machine) => {
@@ -680,6 +705,11 @@ export class Swarm {
       legacyDefaults = loaded.agentDefaultsVersion !== 1;
       this.state = {
         agentDefaultsVersion: 1,
+        retainedReviewBoxes: Array.isArray(loaded.retainedReviewBoxes) ? loaded.retainedReviewBoxes.filter(box =>
+          box && typeof box.agentId === 'string' && typeof box.machine === 'string' && typeof box.id === 'string' && box.id.length > 0) : [],
+        preservedReviewDesks: Array.isArray(loaded.preservedReviewDesks) ? loaded.preservedReviewDesks.filter(machine =>
+          typeof machine === 'string' && machine.length > 0) : [],
+        retainedReviewMachines: Array.isArray(loaded.retainedReviewMachines) ? loaded.retainedReviewMachines.filter(m => typeof m === 'string') : [],
         // Missing legacy defaults meant Claude; do not inherit the new-office proposal.
         settings: { ...this.state.settings, defaultCli: 'claude', defaultModel: DEFAULT_MODEL, ...loaded.settings },
         repos: (loaded.repos ?? []).map((r) => ({
@@ -697,6 +727,8 @@ export class Swarm {
         agents: (loaded.agents ?? []).map((raw) => legacyAgent<PersistedAgent>(raw)).map((a) => ({
           ...a,
           machine: a.machine ?? null,
+          reviewLocalDesk: a.reviewLocalDesk === true || a.profile === 'review' ? true : undefined,
+          reviewBoxId: typeof a.reviewBoxId === 'string' && a.reviewBoxId ? a.reviewBoxId : undefined,
           legacyDeskSlug: typeof a.legacyDeskSlug === 'string' && /^[a-z0-9-]+$/.test(a.legacyDeskSlug) && a.legacyDeskSlug.endsWith(`-${a.id.slice(0, 4)}`) ? a.legacyDeskSlug : undefined,
           boxCli: a.host === 'box' ? (a.boxCli ?? null) : null,
           effort: a.effort ?? '',
@@ -813,7 +845,7 @@ export class Swarm {
         return {
           agentId: a.id,
           rec: a.boxCli!,
-          api: boxApi,
+          api: this.agentBoxApi(a, boxApi),
           record: (rec: BoxCliRecord | null) => this.boxCliRecord(a.id, rec, rec ? undefined : token),
           connection: (up: boolean) => this.boxMachines.connection(a.machine ?? machineName(a.id), up),
         };
@@ -947,6 +979,7 @@ export class Swarm {
           rt.closedPulls.set(pr.number, { number: pr.number, state: pr.state, headRefName: pr.headRefName, closesIssues: pr.closesIssues, at: Date.now() });
           this.holdIssues(repo, rt.closedPulls.get(pr.number)!);
         }
+        const protectedTask = a.task !== 'analysis' && a.task !== 'profile' && this.preservesReviewDesk(a);
         plan.set(
           a,
           reconcileStep({
@@ -955,7 +988,7 @@ export class Swarm {
             task: a.task,
             work: workState(issue, pr?.state ?? null),
             // A cloud agent's desk is in their Box: taken to be there (Upstash may be unreachable, and looking wakes it).
-            deskExists: a.host === 'box' || this.backend.deskExists(this.deskOf(a, repo)),
+            deskExists: !protectedTask && (a.host === 'box' || this.backend.deskExists(this.deskOf(a, repo))),
             cliAlive: alive(a),
             resumable: resumesAfterRestart(a, a.status === 'preparing', this.backend.demo),
           }),
@@ -1007,7 +1040,8 @@ export class Swarm {
       }
       const fix = a.task === 'fix' ? this.state.qa.find((q) => q.devAgentId === a.id && q.status === 'fixing') : undefined;
       if (requeue.has(a) || !resumesAfterRestart(a, preparing.has(a), this.backend.demo)) {
-        this.appendLog(a, [{ kind: 'system', text: '↺ The office server restarted. Starting over from the queue.' }]);
+        this.appendLog(a, [{ kind: 'system', text: this.preservesReviewDesk(a)
+          ? PRESERVED_REVIEW_DESK : '↺ The office server restarted. Starting over from the queue.' }]);
         const rec = a.task === 'qa' ? this.state.qa.find((q) => q.qaAgentId === a.id && q.status === 'testing') : undefined;
         if (rec) this.setQa(rec, { status: 'queued' });
         if (fix) this.setQa(fix, { status: 'failed' });
@@ -1072,6 +1106,7 @@ export class Swarm {
 
   private agentView(a: PersistedAgent, withLog: boolean): AgentView {
     const rt = this.agentRt.get(a.id)!;
+    const retainedReviewBox = this.retainedReviewBox(a.id);
     return {
       id: a.id,
       name: a.name,
@@ -1089,6 +1124,8 @@ export class Swarm {
       cli: a.cli,
       host: a.host === 'box' ? 'box' : 'local',
       profile: a.profile ?? 'generic',
+      ...(this.preservesReviewDesk(a) ? { keepsLocalReviewDesk: true } : {}),
+      ...(retainedReviewBox ? { keepsReviewBox: true } : {}),
       profileRun: a.profileRun ? (({ request: _request, report: _report, plan: _plan, execution: _execution, ...view }) => view)(a.profileRun) : null,
       ...(a.host === 'box' ? { cloud: this.boxMachines.stateOf(a.machine ?? machineName(a.id)), needsSignIn: !!a.needsSignIn } : {}),
       terminal: !!rt.terminal,
@@ -1328,20 +1365,27 @@ export class Swarm {
   }
 
   /** Write the state file now, e.g. before the office stops or hands itself to the launcher. Waits for a write in progress. */
-  private writeState(): Promise<void> {
+  private writeState(write = () => this.writeStateFile()): Promise<void> {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
-    const next = this.writing.then(() => this.writeStateFile());
+    const next = this.writing.then(write);
     this.writing = next.catch(() => undefined);
     return next;
   }
 
-  private async writeStateFile() {
+  private async writeStateFile(transition?: { project: () => Persisted; check: () => Promise<void>; commit: () => void }) {
     for (const a of this.state.agents) a.logTail = (this.agentRt.get(a.id)?.log ?? []).slice(-200);
     await fs.mkdir(path.dirname(STATE_FILE), { recursive: true });
-    const tmp = `${STATE_FILE}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(this.state, null, 2));
-    await fs.rename(tmp, STATE_FILE);
+    const tmp = transition ? `${STATE_FILE}.${crypto.randomUUID()}.tmp` : `${STATE_FILE}.tmp`;
+    try {
+      await fs.writeFile(tmp, JSON.stringify(transition ? transition.project() : this.state, null, 2));
+      await transition?.check();
+      await fs.rename(tmp, STATE_FILE);
+    } catch (err) {
+      if (transition) await fs.rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    transition?.commit();
   }
 
   // ---------- lookups ----------
@@ -1389,8 +1433,14 @@ export class Swarm {
   }
 
   /** Stop what an agent left running at their desk: on their port, or started there. */
-  private releaseDesk(a: PersistedAgent, repo: PersistedRepo) {
+  private releaseDesk(a: PersistedAgent, repo: PersistedRepo, stillPreparing?: () => boolean) {
     if (a.task === 'analysis') return Promise.resolve(); // This task only reads the floor checkout, not a development desk.
+    if (a.host === 'box' && a.machine) {
+      return this.boxActivity(a, () => this.boxMachines.release(a.machine!, repo.fullName, this.port(a)));
+    }
+    if (a.host !== 'box' && (a.profile === 'review' || (a.machine && this.keepsLocalReviewDesk(a.machine)))) {
+      return a.machine ? this.backend.machines.releaseReviewDesk(a.machine, repo.fullName, this.port(a), stillPreparing) : Promise.resolve();
+    }
     return a.machine ? this.machinesFor(a).release(a.machine, repo.fullName, this.port(a)) : this.backend.releaseDesk(repo.fullName, this.agentSlug(a), this.port(a));
   }
 
@@ -1419,19 +1469,102 @@ export class Swarm {
     }
   }
 
-  /** Remove a machine, saying where its unpushed work went; one still in use is tried again by sweepMachines. */
-  private async removeMachine(machine: string, name: string | null, host: MachineHost = 'local') {
-    const r = await this.machinesFor({ host }).remove(machine).catch(() => ({ removed: false, patches: [] as string[] }));
+  private retainedReviewBox(agentId: string) {
+    return this.state.retainedReviewBoxes?.find(box => box.agentId === agentId);
+  }
+
+  private preservesReviewDesk(a: PersistedAgent) {
+    const machine = a.machine ?? machineName(a.id);
+    return a.reviewLocalDesk === true || a.profile === 'review' || !!this.retainedReviewBox(a.id) ||
+      this.hasPreservedReviewDesk(machine);
+  }
+
+  private hasPreservedReviewDesk(machine: string) {
+    return this.state.preservedReviewDesks?.includes(machine) === true ||
+      this.state.retainedReviewMachines?.includes(machine) === true ||
+      this.state.retainedReviewBoxes?.some(box => box.machine === machine) === true;
+  }
+
+  private requireGenericDesk(a: PersistedAgent) {
+    if (this.preservesReviewDesk(a)) throw new HttpError(409, PRESERVED_REVIEW_DESK);
+  }
+
+  private keepsLocalReviewDesk(machine: string) {
+    return this.hasPreservedReviewDesk(machine) ||
+      this.state.agents.some(a => (a.machine ?? machineName(a.id)) === machine && this.preservesReviewDesk(a));
+  }
+
+  private recordReviewBoxCreation(machine: string, box: BoxInfo, api: BoxApi) {
+    const a = this.state.agents.find(a => a.machine === machine && a.host === 'box' && a.profile === 'review');
+    if (!a || this.cloud.boxApi() !== api || !box.id || machineOfBox(box, this.state.officeId) !== machine) return;
+    a.reviewBoxId = box.id;
+    void this.writeState().catch(err => console.warn('could not save the created Review Box identity', err));
+  }
+
+  private protectsReviewBox(box: Pick<BoxInfo, 'id' | 'labels'>) {
+    const machine = machineOfBox(box, this.state.officeId);
+    return machine !== null && (this.state.retainedReviewBoxes?.some(retained => retained.machine === machine && retained.id === box.id) ||
+      this.state.retainedReviewMachines?.includes(machine)) === true;
+  }
+
+  private async boxActivity<T>(a: PersistedAgent, run: () => Promise<T>): Promise<T> {
+    if (this.movingReviewAgents.has(a.id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
+    this.boxActivities.set(a.id, (this.boxActivities.get(a.id) ?? 0) + 1);
+    try {
+      return await run();
+    } finally {
+      const count = this.boxActivities.get(a.id)! - 1;
+      if (count) this.boxActivities.set(a.id, count);
+      else this.boxActivities.delete(a.id);
+    }
+  }
+
+  /** Track even late commands from an auth/CLI that's closing, and refuse them after the host changes. */
+  private agentBoxApi(a: PersistedAgent, api: BoxApi): BoxApi {
+    // The isolated Generic gate binds its pre-authorized API object to the session.
+    if (this.backend.cloud.credentials && a.profile !== 'review' && !this.retainedReviewBox(a.id)) return api;
+    const call = <T>(run: () => Promise<T>) => this.boxActivity(a, async () => {
+      if ((a.profile === 'review' || this.retainedReviewBox(a.id)) &&
+          (a.host !== 'box' || !this.state.agents.includes(a) || this.cloud.boxApi() !== api)) {
+        throw new HttpError(409, 'The agent’s Box connection changed.');
+      }
+      return run();
+    });
+    return {
+      ...api,
+      run: (...args) => call(() => api.run(...args)),
+      session: (...args) => call(() => api.session(...args)),
+      read: (...args) => call(() => api.read(...args)),
+      write: (...args) => call(() => api.write(...args)),
+      files: (...args) => call(() => api.files(...args)),
+    };
+  }
+
+  private reportMachineRemoval(r: { removed: boolean; patches: string[] }, name: string | null, host: MachineHost) {
     if (r.patches.length) this.postMessage('office', `🧳 ${name ?? 'A former agent'} left work that was on no GitHub branch: saved in ${path.dirname(r.patches[0])}.`);
     if (host === 'box' && r.removed) void this.cloud.count().catch(() => undefined);
   }
 
+  /** Remove a machine, saying where its unpushed work went; one still in use is tried again by sweepMachines. */
+  private async removeMachine(machine: string, name: string | null, host: MachineHost = 'local') {
+    if (host === 'local' && this.keepsLocalReviewDesk(machine)) return;
+    const r = await this.machinesFor({ host }).remove(machine).catch(() => ({ removed: false, patches: [] as string[] }));
+    this.reportMachineRemoval(r, name, host);
+  }
+
   /** Machines whose agents are gone (on this computer, or Boxes of this office): removed while still in use, or left by an office that stopped half-way. */
   private async sweepMachines() {
-    for (const host of ['local', 'box'] as const) {
-      const anyones = (m: string) => this.state.agents.some((a) => a.role !== 'ceo' && (a.host ?? 'local') === host && (a.machine ?? machineName(a.id)) === m);
-      for (const m of await this.machinesFor({ host }).list().catch(() => [])) if (!anyones(m)) await this.removeMachine(m, null, host);
+    for (const machine of await this.backend.machines.list().catch(() => [])) {
+      if (!this.keepsLocalReviewDesk(machine) &&
+          !this.state.agents.some(a => a.role !== 'ceo' && a.host !== 'box' && (a.machine ?? machineName(a.id)) === machine)) {
+        await this.removeMachine(machine, null);
+      }
     }
+    await this.boxMachines.sweepOrphans(
+      (machine, id) => this.state.agents.some(a => a.host === 'box' && (a.machine ?? machineName(a.id)) === machine &&
+        (!this.retainedReviewBox(a.id) || this.retainedReviewBox(a.id)?.id === id)),
+      result => this.reportMachineRemoval(result, null, 'box'),
+    ).catch(() => undefined);
   }
 
   private clearTask(a: PersistedAgent) {
@@ -1451,7 +1584,7 @@ export class Swarm {
     const machine = a.machine;
     const idle = () => this.state.agents.includes(a) && a.host === 'box' && a.machine === machine &&
       ((a.status === 'idle' && !a.task) || a.status === 'done') &&
-      !this.finishingAgents.has(a.id) && !a.boxCli && !a.needsSignIn && this.openCodeAuthRun?.agentId !== a.id;
+      !this.finishingAgents.has(a.id) && !this.movingReviewAgents.has(a.id) && !a.boxCli && !a.needsSignIn && this.openCodeAuthRun?.agentId !== a.id;
     if (!machine || !idle() || this.pausingAgents.has(a.id)) return;
     this.pausingAgents.add(a.id);
     void this.boxMachines.pause(machine, idle).catch(() => {
@@ -1470,11 +1603,14 @@ export class Swarm {
   private openCodeAuthRun: { agentId: string; run: BoxSignIn | null } | null = null;
 
   async openCodeConnections(id: string): Promise<OpenCodeConnections> {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(id);
     if ((a.cli || (a.role === 'ceo' ? DEFAULT_CEO_CLI : this.state.settings.defaultCli)) !== 'opencode') throw new HttpError(409, 'Choose OpenCode first.');
     if (a.host === 'box' && a.role !== 'ceo') {
       const machine = this.machineOf(a);
-      return { scope: 'box', scopeKey: `box:${machine}`, integrations: await this.boxMachines.openCodeConnections(machine, this.boxMachines.deskDir(machine, this.repo(a.repoId).fullName)), configuringAgent: this.openCodeAuthRun?.agentId ?? null };
+      const directory = this.boxMachines.deskDir(machine, this.repo(a.repoId).fullName);
+      const integrations = await this.boxActivity(a, () => this.boxMachines.openCodeConnections(machine, directory));
+      return { scope: 'box', scopeKey: `box:${machine}`, integrations, configuringAgent: this.openCodeAuthRun?.agentId ?? null };
     }
     if (!this.backend.openCodeConnections) throw new HttpError(409, 'OpenCode connections are unavailable in this backend.');
     if (a.role === 'ceo') await fs.mkdir(CEO_DIR, { recursive: true });
@@ -1483,6 +1619,7 @@ export class Swarm {
   }
 
   async configureOpenCode(id: string, input: unknown, expectedScope: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(id);
     // Account activation is host-wide. Do not race work, another login, or an existing terminal.
     const replaceable = () => {
@@ -1512,7 +1649,9 @@ export class Swarm {
       const end = async (code: number) => {
         if (this.openCodeAuthRun !== operation) return;
         if (code === 0 && catalog.scope === 'box' && unchanged()) {
-          const ready = await this.boxMachines.openCodeConnectionReady(machine!, this.boxMachines.deskDir(machine!, this.repo(a.repoId).fullName), this.modelFor(a, 'opencode')).catch(() => false);
+          const ready = await this.boxActivity(a, () =>
+            this.boxMachines.openCodeConnectionReady(machine!, this.boxMachines.deskDir(machine!, this.repo(a.repoId).fullName), this.modelFor(a, 'opencode')),
+          ).catch(() => false);
           if (this.openCodeAuthRun !== operation) return;
           if (ready && unchanged()) {
             a.needsSignIn = false;
@@ -1531,7 +1670,7 @@ export class Swarm {
         const boxId = await this.boxMachines.boxId(this.machineOf(a));
         if (!unchanged()) throw new HttpError(409, 'Agent setup changed; reload connections.');
         if (!api || !boxId) throw new HttpError(409, 'Cloud machine is not ready. No Box was created.');
-        operation.run = this.backend.cloud.signIn({ api, boxId, cli: 'opencode', term, agentId: id, authArgs: args }, end);
+        operation.run = this.backend.cloud.signIn({ api: this.agentBoxApi(a, api), boxId, cli: 'opencode', term, agentId: id, authArgs: args }, end);
       } else {
         if (!this.backend.openCodeAuth) throw new HttpError(409, 'OpenCode authentication is unavailable in this backend.');
         operation.run = this.backend.openCodeAuth({ args, term, agentId: id, cwd: a.role === 'ceo' ? CEO_DIR : this.backend.mainDir(this.repo(a.repoId).fullName) }, end);
@@ -1557,7 +1696,7 @@ export class Swarm {
       const a = this.agent(agentId);
       if (a.host === 'box' && a.role !== 'ceo') {
         const machine = this.machineOf(a);
-        return this.boxMachines.openCodeModels(machine, this.boxMachines.deskDir(machine, this.repo(a.repoId).fullName));
+        return this.boxActivity(a, () => this.boxMachines.openCodeModels(machine, this.boxMachines.deskDir(machine, this.repo(a.repoId).fullName)));
       }
       if (a.role === 'ceo') {
         // OpenCode resolves the location before listing models, even before the CEO's first task.
@@ -1791,6 +1930,7 @@ export class Swarm {
 
   disconnectRepo(id: string) {
     const repo = this.repo(id);
+    if (this.state.agents.some(a => a.repoId === id && this.movingReviewAgents.has(a.id))) throw new HttpError(409, 'Wait for the Review host move before disconnecting.');
     if (this.planPublications.has(id)) throw new HttpError(409, 'Pause publication and wait for the in-flight action before disconnecting.');
     this.state.ceo.queue = this.state.ceo.queue.filter((j) => j.repoId !== id);
     for (const r of this.state.requests.filter((x) => x.repoId === id && x.status === 'pending')) {
@@ -2033,7 +2173,16 @@ export class Swarm {
         branches: [...agents.flatMap((a) => (a.branch ? [a.branch] : [])), ...pulls.filter((p) => p.state === 'OPEN').map((p) => p.headRefName)],
       };
       const r = await this.backend.sweepDesks(repo.fullName, keep);
-      for (const a of agents) if (a.machine) r.branches += await this.machinesFor(a).sweep(a.machine, repo.fullName, keep.branches).catch(() => 0);
+      for (const a of agents) if (a.machine && this.state.agents.includes(a)) {
+        const machine = a.machine;
+        if (a.host === 'box' && !this.preservesReviewDesk(a)) {
+          r.branches += await this.boxActivity(a, () => this.boxMachines.sweep(machine, repo.fullName, keep.branches,
+            () => a.host === 'box' && this.state.agents.includes(a) && !this.preservesReviewDesk(a))).catch(() => 0);
+        } else if (a.host !== 'box' && !this.keepsLocalReviewDesk(machine)) {
+          r.branches += await this.backend.machines.sweep(machine, repo.fullName, keep.branches,
+            () => a.host !== 'box' && this.state.agents.includes(a) && !this.keepsLocalReviewDesk(machine)).catch(() => 0);
+        }
+      }
       const desks = r.desks + r.folders;
       const saved = r.patches.length ? ` (${r.patches.length} patch${r.patches.length === 1 ? '' : 'es'} saved to ${path.dirname(r.patches[0])})` : '';
       console.log(`desk sweep ${repo.fullName}: ${desks} desks, ${r.branches} branches removed${saved}${r.skipped.length ? `, ${r.skipped.length} still in use` : ''}`);
@@ -2112,7 +2261,7 @@ export class Swarm {
   }
 
   private async finishShutdown(restart: boolean): Promise<void> {
-    await Promise.allSettled([...this.planPublications.values()]);
+    await Promise.allSettled([...this.planPublications.values(), ...this.movingReviewAgents.values()]);
     if (this.openCodeAuthRun) this.cancelOpenCodeConfiguration(this.openCodeAuthRun.agentId);
     this.backend.cloud.detach(); // cloud agents' CLIs carry on in their Boxes: their records are final from here
     await this.writeState().catch((err) => console.warn('could not save the state', err));
@@ -2474,8 +2623,8 @@ export class Swarm {
     if (plannedHost && opts.host && opts.host !== plannedHost) throw new HttpError(409, 'Host incompatible with the approved project environments.');
     const host = this.hostFor(plannedHost ?? opts.host, cli || this.state.settings.defaultCli, !!plannedHost || !!opts.strict);
     if (opts.profile !== undefined && !isWorkerProfile(opts.profile)) throw new HttpError(400, 'Choose a valid worker profile.');
-    const profile = opts.profile ?? 'generic';
-    if (profile !== 'generic' && host !== 'box') throw new HttpError(400, 'Application review and Vercel deployment profiles require an Upstash Box.');
+    const profile = (opts.profile ?? 'generic') as WorkerProfile;
+    if (!supportsWorkerProfile(host, profile)) throw new HttpError(400, 'Vercel deployment profiles require an Upstash Box.');
     // A cloud agent's CLI is the one the office installs in their Box, not this computer's.
     const localCli = cli || this.state.settings.defaultCli;
     if (host === 'local' && (cli || localCli === 'opencode') && !this.cliReady(localCli)) throw new HttpError(400, `${cliLabel(localCli)} isn't installed on this computer.`);
@@ -2497,7 +2646,8 @@ export class Swarm {
       cli,
       machine: machineName(id),
       ...(host === 'box' ? { host } : {}),
-      ...(profile !== 'generic' ? { profile: profile as WorkerProfile } : {}),
+      ...(profile !== 'generic' ? { profile } : {}),
+      ...(profile === 'review' ? { reviewLocalDesk: true } : {}),
       status: 'idle',
       issueNumber: null,
       issueTitle: null,
@@ -2540,6 +2690,8 @@ export class Swarm {
     if (want === 'local') return 'local';
     const why = !this.cloud.boxApi()
       ? 'Cloud agents need your Upstash Box API key first: Settings → Cloud agents.'
+      : this.hasRetainedReviewBoxes() && (!this.cloud.countedBoxes() || this.cloud.view().keyError)
+        ? `Verify the current account inventory in Settings → Cloud agents before creating another Box. The Box limit (${this.state.settings.cloud.boxLimit}) cannot be checked.`
       : !this.boxRoom(moving)
           ? `Your Upstash plan's Box limit (${this.state.settings.cloud.boxLimit}) is reached. Raise it in Settings → Cloud agents if your plan allows more, or delete Boxes you don't need.`
           : null;
@@ -2550,16 +2702,37 @@ export class Swarm {
 
   /** There's room for one more Box under the plan's limit (Boxes on the account, or cloud agents, whichever is more). */
   private boxRoom(moving?: PersistedAgent) {
-    const agents = this.state.agents.filter((a) => a.host === 'box' && a !== moving).length;
-    return Math.max(this.cloud.view().boxes?.total ?? 0, agents) < this.state.settings.cloud.boxLimit;
+    const agents = this.state.agents.filter((a) => a.host === 'box' && a !== moving);
+    const retained = this.state.retainedReviewBoxes ?? [];
+    const counted = this.cloud.countedBoxes();
+    const limit = this.state.settings.cloud.boxLimit;
+    if (!this.hasRetainedReviewBoxes()) return Math.max(counted?.length ?? 0, agents.length) < limit;
+    if (!counted || this.cloud.view().keyError) return false;
+    const pending = agents.filter(a => {
+      const id = retained.find(box => box.agentId === a.id)?.id ?? a.reviewBoxId;
+      const machine = a.machine ?? machineName(a.id);
+      return !counted.some(box => (!id || id === box.id) && machineOfBox(box, this.state.officeId) === machine);
+    });
+    return counted.length + pending.length < limit;
+  }
+
+  private hasRetainedReviewBoxes() {
+    return !!(this.state.retainedReviewBoxes?.length || this.state.retainedReviewMachines?.length);
+  }
+
+  private async checkBoxCreation(machine: string, api: BoxApi) {
+    await this.cloud.count();
+    const a = this.state.agents.find(a => a.host === 'box' && a.machine === machine);
+    if (!a || this.stopping || this.cloud.boxApi() !== api || !this.boxRoom(a)) {
+      throw new Error('Box creation requires a verified inventory and room under the Box limit.');
+    }
   }
 
   /** Create and set up a new cloud agent's Box in the background, so their first task doesn't wait for it. */
   private bringUpBox(a: PersistedAgent) {
     const machine = this.machineOf(a);
     const note = (text: string) => this.appendLog(a, [{ kind: 'system', text: `☁ ${text}` }]);
-    void this.boxMachines
-      .ensure(machine, note)
+    void this.boxActivity(a, () => this.boxMachines.ensure(machine, note))
       .then(() => {
         note('Their cloud machine is ready.');
         void this.cloud.count().catch(() => undefined);
@@ -2577,25 +2750,119 @@ export class Swarm {
    * saved to leftovers); sessions can't move between machines, so their next one starts fresh.
    */
   private moveAgent(a: PersistedAgent, to: MachineHost) {
-    if (to !== 'box' && !genericWorker(a)) throw new HttpError(409, 'Switch to Generic worker before moving this worker to the computer.');
+    if (!supportsWorkerProfile(to, a.profile)) throw new HttpError(409, 'Switch to Generic worker before moving this worker to the computer.');
     if (!compatibleHost(this.repo(a.repoId).appStarter, to)) throw new HttpError(409, 'Host incompatible with the approved project environments.');
     if ((a.host ?? 'local') === to) return;
     if (a.task || BUSY.includes(a.status)) throw new HttpError(409, `${a.name} is on a task: move them once it's done.`);
+    const rt = this.agentRt.get(a.id);
+    if (rt?.session || rt?.pendingBoxStart || this.issuePreparations.has(a.id) || this.finishingAgents.has(a.id) || this.dropping.has(a.id)) throw new HttpError(409, 'Wait for the current work and cleanup to finish before moving this worker.');
+    const retained = this.retainedReviewBox(a.id);
+    if (!retained && a.machine && this.state.retainedReviewMachines?.includes(a.machine)) {
+      throw new HttpError(409, 'The previous Box has no verified ID. Changing hosts could replace it.');
+    }
+    if (retained || (a.host === 'box' && to === 'local' && a.profile === 'review')) {
+      return this.moveReviewAgent(a, to);
+    }
     const host = this.hostFor(to, a.cli || this.state.settings.defaultCli, true, a);
     const from = a.host ?? 'local';
     this.agentRt.get(a.id)?.terminal?.releaseIdle?.(); // a CLI still waiting at its prompt stays where it was
     if (a.machine) void this.removeMachine(a.machine, a.name, from);
-    if (host === 'box') a.host = 'box';
-    else delete a.host;
-    a.boxCli = null;
-    this.dropSignIn(a.id);
-    delete a.needsSignIn;
-    delete a.openCodeAuthRejected;
-    a.sessionId = null;
-    a.sessionCli = null;
-    for (const q of this.state.qa) if (q.devAgentId === a.id) q.devSessionId = null;
-    this.appendLog(a, [{ kind: 'system', text: host === 'box' ? '☁ Moving to the cloud: an Upstash Box of their own.' : '🖥️ Moving back to this computer.' }]);
+    this.finishAgentMove(a, host);
+    if (host === 'local') delete a.reviewBoxId;
     if (host === 'box') this.bringUpBox(a);
+  }
+
+  private async moveReviewAgent(a: PersistedAgent, to: MachineHost) {
+    const machine = a.machine;
+    const from = a.host;
+    const cli = a.cli || this.state.settings.defaultCli;
+    const api = this.cloud.boxApi();
+    const office = this.state.officeId;
+    const repo = this.repo(a.repoId);
+    if (to === 'local' && (a.cli || cli === 'opencode') && !this.cliReady(cli)) throw new HttpError(409, `${cliLabel(cli)} isn't installed on this computer.`);
+    const idle = () => {
+      const rt = this.agentRt.get(a.id);
+      const signIn = this.signIns.get(a.id);
+      return !this.stopping && this.state.agents.includes(a) && a.host === from &&
+        a.machine === machine && a.status === 'idle' && !a.task && !a.boxCli &&
+        this.cloud.boxApi() === api && this.state.officeId === office && !this.changingCloudKey &&
+        compatibleHost(repo.appStarter, to) && !rt?.session && !rt?.pendingBoxStart && !rt?.terminal?.live &&
+        !this.finishingAgents.has(a.id) && !this.dropping.has(a.id) && !signIn?.run && !signIn?.starting &&
+        this.openCodeAuthRun?.agentId !== a.id && !this.pausingAgents.has(a.id) && !this.boxActivities.has(a.id) &&
+        !!machine && !['creating', 'setting-up'].includes(this.boxMachines.stateOf(machine));
+    };
+    if (!machine || !api || !idle()) throw new HttpError(409, 'Connect the Box account and wait for Review work and Box operations to finish before moving.');
+    const existing = this.retainedReviewBox(a.id);
+    const id = existing?.id ?? a.reviewBoxId;
+    if (!id || (to === 'box' && !existing) || (existing && existing.machine !== machine)) {
+      throw new HttpError(409, 'The previous Box has no verified ID. Keep this worker on its current host or create a separate local Review worker.');
+    }
+    this.issuePreparations.add(a.id);
+    const moving = Promise.resolve().then(async () => {
+      if (!idle()) throw new Error('Move interrupted');
+      if (to === 'local') await this.boxMachines.pauseForReviewMove(machine, id, idle);
+      const retained = { agentId: a.id, machine, id };
+      await this.writeState(() => this.writeStateFile({
+        project: () => ({
+          ...this.state,
+          retainedReviewBoxes: this.reviewBoxesWith(retained),
+          agents: this.state.agents.map(agent => agent === a ? { ...agent, ...this.movedAgentState(to) } : agent),
+          qa: this.state.qa.map(q => q.devAgentId === a.id ? { ...q, devSessionId: null } : q),
+        }),
+        check: async () => {
+          if (!idle()) throw new Error('Move interrupted');
+          await this.boxMachines.verifyPausedReviewBox(machine, id);
+          if (!idle()) throw new Error('Move interrupted');
+        },
+        commit: () => {
+          this.state.retainedReviewBoxes = this.reviewBoxesWith(retained);
+          this.applyAgentMove(a, to);
+        },
+      }));
+    });
+    this.movingReviewAgents.set(a.id, moving);
+    try {
+      await moving;
+    } catch {
+      throw new HttpError(409, to === 'local'
+        ? 'The Review move could not be confirmed. The worker stays assigned to its Box. Check its pause status before retrying.'
+        : 'The move could not be confirmed. The worker stays local. Check that the retained Box is paused on the connected account.');
+    } finally {
+      this.issuePreparations.delete(a.id);
+      this.movingReviewAgents.delete(a.id);
+    }
+    this.noteAgentMove(a, to);
+    if (to === 'box' && !this.stopping) {
+      this.bringUpBox(a);
+    } else if (to === 'local') {
+      this.appendLog(a, [{ kind: 'system', text: 'The previous Box is paused and retained with its files.' }]);
+    }
+    this.emitAgent(a);
+    void this.cloud.count().catch(() => undefined);
+  }
+
+  private reviewBoxesWith(retained: RetainedReviewBox) {
+    return [...(this.state.retainedReviewBoxes ?? []).filter(box => box.agentId !== retained.agentId), retained];
+  }
+
+  private movedAgentState(host: MachineHost): Partial<PersistedAgent> {
+    return { host: host === 'box' ? 'box' : undefined, boxCli: null, needsSignIn: undefined,
+      openCodeAuthRejected: undefined, sessionId: null, sessionCli: null };
+  }
+
+  private finishAgentMove(a: PersistedAgent, host: MachineHost) {
+    this.applyAgentMove(a, host);
+    this.noteAgentMove(a, host);
+  }
+
+  private applyAgentMove(a: PersistedAgent, host: MachineHost) {
+    Object.assign(a, this.movedAgentState(host));
+    for (const q of this.state.qa) if (q.devAgentId === a.id) q.devSessionId = null;
+  }
+
+  private noteAgentMove(a: PersistedAgent, host: MachineHost) {
+    this.dropSignIn(a.id);
+    this.appendLog(a, [{ kind: 'system', text: host === 'box' ? '☁ Moving to the cloud: an Upstash Box of their own.' : '🖥️ Moving back to this computer.' }]);
   }
 
   /**
@@ -2615,7 +2882,7 @@ export class Swarm {
     const browser = browserTesting ? await api.browser(boxId).catch(() => false) : false;
     let token: string | undefined;
     return {
-      api, boxId, env: creds.env, apiKeyHelper: creds.apiKeyHelper, browser,
+      api: this.agentBoxApi(a, api), boxId, env: creds.env, apiKeyHelper: creds.apiKeyHelper, browser,
       record: (rec) => {
         if (rec) token = rec.token;
         if (rec || token) this.boxCliRecord(a.id, rec, rec ? undefined : token);
@@ -2645,8 +2912,11 @@ export class Swarm {
 
   // Settings → Cloud agents (REST)
 
-  setCloudKey(key: string) {
-    return this.cloud.setKey(key).then((view) => {
+  async setCloudKey(key: string) {
+    if (this.changingCloudKey || this.movingReviewAgents.size) throw new HttpError(409, 'Wait for the current cloud settings or Review move to finish.');
+    this.changingCloudKey = true;
+    try {
+      const view = await this.cloud.setKey(key);
       if (!view.keySet && this.state.settings.cloud.machineKind === 'box') {
         // No key, no cloud: new agents work on this computer until it's back.
         this.state.settings.cloud = { ...this.state.settings.cloud, machineKind: 'local' };
@@ -2654,7 +2924,9 @@ export class Swarm {
         this.save();
       }
       return view;
-    });
+    } finally {
+      this.changingCloudKey = false;
+    }
   }
 
   setCloudToken(kind: string, value: string) {
@@ -2670,15 +2942,16 @@ export class Swarm {
 
   private boxSignedIn(a: PersistedAgent, cli: AgentCli) {
     const machine = this.machineOf(a);
-    return this.boxMachines.signedIn(machine, cli, this.boxMachines.deskDir(machine, this.repo(a.repoId).fullName), this.modelFor(a, cli));
+    return this.boxActivity(a, () => this.boxMachines.signedIn(machine, cli, this.boxMachines.deskDir(machine, this.repo(a.repoId).fullName), this.modelFor(a, cli)));
   }
 
   /** Explicit post-auth check for a held-free OpenCode Box: metadata only, never provisions or releases a task. */
   async refreshOpenCodeSignIn(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a=this.agent(id);
     if(a.host!=='box'||(a.cli||this.state.settings.defaultCli)!=='opencode'||BUSY.includes(a.status)||this.signIns.get(id)?.held)throw new HttpError(409,'Stop held work before verifying this OpenCode connection.');
     const machine=this.machineOf(a);
-    const ready=await this.boxMachines.openCodeConnectionReady(machine,this.boxMachines.deskDir(machine,this.repo(a.repoId).fullName),this.modelFor(a,'opencode'));
+    const ready=await this.boxActivity(a, () => this.boxMachines.openCodeConnectionReady(machine,this.boxMachines.deskDir(machine,this.repo(a.repoId).fullName),this.modelFor(a,'opencode')));
     if(!this.state.agents.includes(a)||a.host!=='box'||this.machineOf(a)!==machine)throw new HttpError(409,'Agent host changed during connection check.');
     if(ready){this.dropSignIn(id);a.needsSignIn=false;delete a.openCodeAuthRejected;this.emitAgent(a);this.save();}
     return ready;
@@ -2686,10 +2959,11 @@ export class Swarm {
 
   /** Detailed OAuth-only smoke-gate probe; never provisions a Box or releases held work. */
   async inspectOpenCodeSignIn(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a=this.agent(id);
     if(a.host!=='box'||(a.cli||this.state.settings.defaultCli)!=='opencode'||BUSY.includes(a.status)||this.signIns.get(id)?.held)throw new HttpError(409,'Stop held work before verifying this OpenCode connection.');
     const machine=this.machineOf(a);
-    const result=await this.boxMachines.openCodeReadiness(machine,this.boxMachines.deskDir(machine,this.repo(a.repoId).fullName),this.modelFor(a,'opencode'));
+    const result=await this.boxActivity(a, () => this.boxMachines.openCodeReadiness(machine,this.boxMachines.deskDir(machine,this.repo(a.repoId).fullName),this.modelFor(a,'opencode')));
     if(!this.state.agents.includes(a)||a.host!=='box'||this.machineOf(a)!==machine)throw new HttpError(409,'Agent host changed during connection check.');
     if(result.state==='ready'){this.dropSignIn(id);a.needsSignIn=false;delete a.openCodeAuthRejected;this.emitAgent(a);this.save();}
     return result;
@@ -2754,6 +3028,7 @@ export class Swarm {
 
   /** Start the CLI's own sign-in in their terminal, unless it's running already. */
   private async startSignIn(a: PersistedAgent) {
+    if (this.movingReviewAgents.has(a.id)) return;
     if (this.backend.cloud.automaticSignIn === false) return;
     if (this.configuringOpenCode) return;
     const cli = a.cli || this.state.settings.defaultCli;
@@ -2765,7 +3040,7 @@ export class Swarm {
     try {
       const boxId = await this.boxMachines.ensure(this.machineOf(a), (text) => this.appendLog(a, [{ kind: 'system', text: `☁ ${text}` }]));
       if (!a.needsSignIn || this.signIns.get(a.id) !== s || s.cli !== cli || !this.state.agents.includes(a)) return;
-      s.run = this.backend.cloud.signIn({ api, boxId, cli, term: this.terminalFor(a), agentId: a.id }, (code) => void this.signInEnded(a, s, code));
+      s.run = this.backend.cloud.signIn({ api: this.agentBoxApi(a, api), boxId, cli, term: this.terminalFor(a), agentId: a.id }, (code) => void this.signInEnded(a, s, code));
       this.emitAgent(a); // their terminal is there to open now
       this.pollSignIn(a, s);
     } catch (err) {
@@ -2829,7 +3104,7 @@ export class Swarm {
    */
   private async checkSignIn(a: PersistedAgent, fresh = false) {
     const cli = a.cli || this.state.settings.defaultCli;
-    if (a.host !== 'box' || a.role === 'ceo' || !this.cloud.boxApi()) return;
+    if (a.host !== 'box' || a.role === 'ceo' || this.movingReviewAgents.has(a.id) || !this.cloud.boxApi()) return;
     if (fresh) {
       const s = this.signIns.get(a.id);
       s?.run?.stop();
@@ -2840,14 +3115,16 @@ export class Swarm {
       return;
     }
     const creds = await this.cloud.credentials(cli).catch(() => null);
+    if (this.movingReviewAgents.has(a.id) || a.host !== 'box') return;
     const ok = !creds ? null : creds.ownLogin ? await this.boxSignedIn(a, cli).catch(() => null) : true;
-    if (!this.state.agents.includes(a) || a.host !== 'box') return;
+    if (!this.state.agents.includes(a) || a.host !== 'box' || this.movingReviewAgents.has(a.id)) return;
     if (ok === true) this.signedIn(a);
     else if (ok === false) this.holdForSignIn(a, cli, null);
   }
 
   /** POST /api/agents/:id/sign-in: start a cloud agent's sign-in (over) in their terminal: it ended, went stale or never started. */
   signIn(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     if (this.configuringOpenCode) throw new HttpError(409, 'Finish OpenCode authentication in the terminal first.');
     const a = this.agent(id);
     if (a.host !== 'box') throw new HttpError(409, `${a.name} works on this computer: their coding agent signs in there.`);
@@ -2908,6 +3185,7 @@ export class Swarm {
   }
 
   updateAgent(id: string, patch: { name?: string; model?: string; effort?: string; cli?: string; host?: string; profile?: string; look?: string; color?: string; hair?: string; style?: unknown }) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     if (this.openCodeAuthRun?.agentId === id && (patch.host !== undefined || patch.cli !== undefined)) throw new HttpError(409, 'Finish or stop OpenCode authentication before changing the host or coding agent.');
     const a = this.agent(id);
     if (patch.profile !== undefined) {
@@ -2915,11 +3193,19 @@ export class Swarm {
       if (a.role === 'ceo') throw new HttpError(400, 'Worker profiles are not available for the CEO.');
       if (a.task || BUSY.includes(a.status) || this.agentRt.get(id)?.session || this.agentRt.get(id)?.pendingBoxStart || this.finishingAgents.has(id) || this.issuePreparations.has(id)) throw new HttpError(409, 'Clear the desk and wait for work to finish before changing its profile.');
       if (patch.host !== undefined) throw new HttpError(400, 'Change the host and profile separately.');
-      if (patch.profile !== 'generic' && a.host !== 'box') throw new HttpError(400, 'This profile requires an Upstash Box.');
+      if (!supportsWorkerProfile(a.host, patch.profile)) throw new HttpError(400, 'This profile requires an Upstash Box.');
     }
     if (a.task === 'profile' && (patch.cli !== undefined || patch.model !== undefined || patch.effort !== undefined || patch.host !== undefined)) throw new HttpError(409, 'Clear the profile task before changing its execution settings; deployment plans must be prepared again.');
-    if (patch.host !== undefined && a.role !== 'ceo' && (patch.host === 'box' || patch.host === 'local')) this.moveAgent(a, patch.host);
+    if (patch.host !== undefined && a.role !== 'ceo' && (patch.host === 'box' || patch.host === 'local')) {
+      if ((a.host ?? 'local') !== patch.host && (this.retainedReviewBox(a.id) ||
+          (a.host === 'box' && a.profile === 'review' && patch.host === 'local'))) {
+        if (Object.keys(patch).length > 1) throw new HttpError(400, 'Move the Review worker separately from other settings changes.');
+        return this.moveAgent(a, patch.host);
+      }
+      this.moveAgent(a, patch.host);
+    }
     if (patch.profile !== undefined) {
+      if (a.profile === 'review' || patch.profile === 'review') a.reviewLocalDesk = true;
       a.profile = patch.profile as WorkerProfile;
       delete a.profileRun;
       a.sessionId = null;
@@ -2956,10 +3242,16 @@ export class Swarm {
   }
 
   fireAgent(id: string, force = false) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(id);
     if (a.role === 'ceo') throw new HttpError(409, `${a.name} runs the company and can't be let go.`);
     if (!force && this.state.agents.filter((x) => x.repoId === a.repoId).length <= 1) {
       throw new HttpError(409, `${a.name} is the only agent on this floor, and every floor keeps at least one.`);
+    }
+    // The same snapshot that removes the worker must still protect their machine.
+    // A Review desk is only created on a machine, never in the legacy floor desk.
+    if (a.machine && this.preservesReviewDesk(a) && !this.hasPreservedReviewDesk(a.machine)) {
+      (this.state.preservedReviewDesks ??= []).push(a.machine);
     }
     for (const r of this.state.requests.filter((x) => x.kind === 'let-go' && x.agentId === id && x.status === 'pending')) {
       this.decide(r, { status: 'approved', note: 'They were let go directly.', decidedBy: 'manager' });
@@ -3031,6 +3323,7 @@ export class Swarm {
   }
 
   resetAgent(id: string) {
+    if (this.movingReviewAgents.has(id)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     this.quotaWaiting.delete(id);
     const a = this.agent(id);
     if (BUSY.includes(a.status)) throw new HttpError(409, `${a.name} is busy; stop them first`);
@@ -3079,10 +3372,11 @@ export class Swarm {
   private profileWorker(id: string) {
     const a = this.agent(id);
     const rt = this.agentRt.get(id);
-    if (a.role === 'ceo' || a.host !== 'box' || genericWorker(a)) throw new HttpError(409, 'Choose a cloud review or Vercel profile first.');
+    if (a.role === 'ceo' || genericWorker(a) || !supportsWorkerProfile(a.host, a.profile)) throw new HttpError(409, 'Choose a supported work profile first.');
     if (BUSY.includes(a.status) || rt?.session || rt?.pendingBoxStart || this.finishingAgents.has(id) || this.issuePreparations.has(id) || this.dropping.has(id)) throw new HttpError(409, 'Wait for the current work and cleanup to finish.');
     if (a.task && a.task !== 'profile') throw new HttpError(409, 'Clear the existing task first.');
     const repo = this.repo(a.repoId);
+    if (!compatibleHost(repo.appStarter, a.host ?? 'local')) throw new HttpError(409, 'Host incompatible with the approved project environments.');
     this.requirePlanReady(repo, a);
     if (this.repoRt.get(repo.id)?.cloneStatus !== 'ready') throw new HttpError(409, 'Wait until the repository checkout is ready.');
     this.ensureUsage(a, 'issue');
@@ -3102,19 +3396,31 @@ export class Swarm {
     };
     a.profileRun = run;
     const branch = `swarm/profile-${run.id}`;
-    this.beginTask(a, { task: 'profile', issueNumber: null, issueTitle: a.profile === 'review' ? 'Application review' : 'Vercel preflight', branch, prNumber: null, prUrl: null, sessionId: null, sessionCli: null }, 'Manual cloud profile task', 'Preparing an isolated worktree without running project scripts…');
+    this.beginTask(a, { task: 'profile', issueNumber: null, issueTitle: a.profile === 'review' ? 'Application review' : 'Vercel preflight', branch, prNumber: null, prUrl: null, sessionId: null, sessionCli: null }, a.host === 'box' ? 'Manual cloud profile task' : 'Manual local profile task', 'Preparing an isolated worktree without running project scripts…');
     this.issuePreparations.add(id);
+    const stillPreparing = () => !this.stopping && a.status === 'preparing' && a.task === 'profile'
+      && a.profileRun === run && a.branch === branch && this.state.agents.includes(a);
     void (async () => {
+      if (a.host !== 'box') await this.releaseDesk(a, repo, stillPreparing);
+      if (!stillPreparing()) return;
       await this.agentRt.get(id)?.terminal?.releaseIdle?.();
-      await this.releaseDesk(a, repo);
-      if (a.status !== 'preparing' || a.profileRun !== run || !this.state.agents.includes(a)) return;
+      if (!stillPreparing()) return;
+      if (a.host === 'box') await this.releaseDesk(a, repo);
+      if (!stillPreparing()) return;
       const machine = this.machineOf(a);
-      const cwd = await this.boxMachines.prepareProfileDesk(machine, repo.fullName, repo.defaultBranch, branch);
-      if (a.status !== 'preparing' || a.profileRun !== run || !this.state.agents.includes(a)) return;
-      const state = await this.boxMachines.profileState(machine, repo.fullName);
-      if (!state.clean || state.branch !== branch) throw new Error('Profile worktree is not clean or is on another branch. Files were not reset.');
-      run.commit = state.commit;
-      if (a.status === 'preparing' && a.profileRun === run && this.state.agents.includes(a)) await this.startAgentSession(a, repo, cwd, profilePrompt(run), profileSystem(run, repo.fullName) + '\n' + communicationInstructions(this.state.settings.language));
+      let prepared: { cwd: string; commit: string };
+      if (a.host === 'box') {
+        const cwd = await this.boxMachines.prepareProfileDesk(machine, repo.fullName, repo.defaultBranch, branch);
+        if (!stillPreparing()) return;
+        const state = await this.boxMachines.profileState(machine, repo.fullName);
+        if (!state.clean || state.branch !== branch) throw new Error('Profile worktree is not clean or is on another branch. Files were not reset.');
+        prepared = { cwd, commit: state.commit };
+      } else {
+        prepared = await this.backend.machines.prepareReviewDesk(machine, repo.fullName, branch, stillPreparing);
+      }
+      if (!stillPreparing()) return;
+      run.commit = prepared.commit;
+      await this.startAgentSession(a, repo, prepared.cwd, profilePrompt(run), profileSystem(run, repo.fullName, a.host ?? 'local') + '\n' + communicationInstructions(this.state.settings.language));
     })().catch(err => this.profileSetupFailed(a, run, err)).finally(() => {
       this.issuePreparations.delete(id);
       if (this.state.agents.includes(a)) { this.emitAgent(a); this.save(); }
@@ -3124,6 +3430,7 @@ export class Swarm {
 
   /** Consent is bound to the exact completed plan; repeated/stale approval cannot launch a second deployment. */
   approveProfile(id: string, raw: unknown) {
+    if (!supportsWorkerProfile(this.agent(id).host, 'vercel')) throw new HttpError(409, 'Vercel deployment requires an Upstash Box.');
     const { a, repo } = this.profileWorker(id);
     const b = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
     const run = a.profileRun;
@@ -3158,6 +3465,7 @@ export class Swarm {
 
   /** A manual, local, read-only workflow: no issue, worktree, dependency install or PR pipeline. */
   analyze(agentId: string, text: string, resume = false) {
+    if (this.movingReviewAgents.has(agentId)) throw new HttpError(409, 'Wait for the Review host move to finish.');
     const a = this.agent(agentId);
     if (!genericWorker(a)) throw new HttpError(409, 'Use the selected profile task, or switch to Generic worker.');
     if (a.role === 'ceo') throw new HttpError(400, 'Give analysis tasks to a team member, not the CEO.');
@@ -3189,7 +3497,7 @@ export class Swarm {
 
   private canResumeIssue(a: PersistedAgent): boolean {
     const rt = this.agentRt.get(a.id);
-    return a.role !== 'ceo' && a.task === 'issue' && (a.status === 'stopped' || a.status === 'error')
+    return a.role !== 'ceo' && !this.preservesReviewDesk(a) && a.task === 'issue' && (a.status === 'stopped' || a.status === 'error')
       && a.issueNumber !== null && !!a.branch && !a.prNumber && !a.prUrl && !a.sessionId
       && !!rt && !rt.session && !rt.pendingBoxStart && !rt.terminal?.live && !a.needsSignIn
       && !this.issuePreparations.has(a.id) && !this.dropping.has(a.id);
@@ -3198,13 +3506,15 @@ export class Swarm {
   /** Manager-confirmed recovery only; stale UI state cannot restart another task. */
   async resumeIssue(agentId: string, repoId: string, issueNumber: number) {
     const a = this.agent(agentId);
+    this.requireGenericDesk(a);
     if (a.repoId !== repoId || a.issueNumber !== issueNumber || !this.canResumeIssue(a)) throw new HttpError(409, 'This interrupted issue can no longer be resumed. Refresh the office and check the agent.');
     return this.assignIssue(agentId, issueNumber, undefined, false, a.branch!);
   }
 
   private async assignIssue(agentId: string, issueNumber: number, note?: string, waitForDeps = false, resumeBranch?: string) {
-    if (!genericWorker(this.agent(agentId))) throw new HttpError(409, 'This worker is reserved for manual profile tasks. Switch to Generic worker to assign issues.');
     const a = this.agent(agentId);
+    if (!genericWorker(a)) throw new HttpError(409, 'This worker is reserved for manual profile tasks.');
+    this.requireGenericDesk(a);
     const repo = this.repo(a.repoId);
     this.requirePlanReady(repo, a);
     if (a.role === 'ceo') throw new HttpError(400, `${a.name} runs the company; give issues to the agents on the floors.`);
@@ -3320,6 +3630,7 @@ export class Swarm {
 
   /** A browser opened an agent's terminal (/ws/term?agent=<id>). */
   attachTerminal(agentId: string, ws: WebSocket) {
+    if (this.movingReviewAgents.has(agentId)) return ws.close(4409, 'Wait for the Review host move to finish.');
     const a = this.state.agents.find((x) => x.id === agentId);
     // Opening the terminal of a cloud agent who waits for a sign-in (at their desk, or 🔑 Sign in) starts one if none runs.
     if (a?.needsSignIn && a.host === 'box') {
@@ -3353,7 +3664,7 @@ export class Swarm {
         request: { instructions: '<manager task>', baseline: '', url: '', target: 'preview' }, report: '', plan: '<separately approved deployment plan>',
       };
       return { kind: 'agent', parts: sample.profile === 'review'
-        ? [{ label: 'Application review', text: profileSystem(sample, repo.fullName) }]
+        ? [{ label: 'Application review', text: profileSystem(sample, repo.fullName, a.host ?? 'local') }]
         : [{ label: 'Vercel preflight', text: profileSystem({ ...sample, phase: 'preflight' }, repo.fullName) },
           { label: 'After deployment approval', text: profileSystem({ ...sample, phase: 'deploy' }, repo.fullName) }] };
     }
@@ -3389,15 +3700,20 @@ export class Swarm {
   /** job: the PR fix or QA run this desk is for; if the desk can't be set up, the PR pays for it, not the agent. */
   private async prepare(a: PersistedAgent, repo: PersistedRepo, base: { pr?: number; preserve?: boolean }, branch: string, job?: PrepJob): Promise<{ cwd: string; deps: DepsOutcome } | null> {
     try {
+      this.requireGenericDesk(a);
       this.requirePlanReady(repo, a);
       if (this.repoRt.get(repo.id)?.cloneStatus !== 'ready') await this.cloneRepo(repo.id);
+      this.requireGenericDesk(a);
       const note = (text: string) => this.appendLog(a, [{ kind: 'system', text }]);
       const cwd = await setUpDesk(this.agentRt.get(a.id)?.terminal, {
         release: () => this.releaseDesk(a, repo),
-        prepare: () => base.preserve && !a.machine && a.host !== 'box'
+        prepare: () => {
+          this.requireGenericDesk(a);
           // An interrupted legacy desk must not migrate to a different clone.
-          ? this.backend.prepareDesk(repo.fullName, { defaultBranch: repo.defaultBranch, preserve: true }, this.agentSlug(a), branch, note)
-          : this.machinesFor(a).prepareDesk(this.machineOf(a), repo.fullName, { defaultBranch: repo.defaultBranch, pr: base.pr, ...(base.preserve ? { preserve: true } : {}) }, branch, note),
+          return base.preserve && !a.machine && a.host !== 'box'
+            ? this.backend.prepareDesk(repo.fullName, { defaultBranch: repo.defaultBranch, preserve: true }, this.agentSlug(a), branch, note)
+            : this.machinesFor(a).prepareDesk(this.machineOf(a), repo.fullName, { defaultBranch: repo.defaultBranch, pr: base.pr, ...(base.preserve ? { preserve: true } : {}) }, branch, note);
+        },
       });
       if (base.preserve && !a.machine && a.host !== 'box') a.legacyDeskSlug = path.basename(cwd);
       this.deskAlerts.delete(a.id);
@@ -3604,6 +3920,21 @@ export class Swarm {
         });
       return;
     }
+    const run = a.task === 'profile' && !mode ? a.profileRun : undefined;
+    if (run) {
+      return this.backend.machines.verifyReviewDesk(this.machineOf(a), repo.fullName, a.branch!, run.commit)
+        .then(() => {
+          if (!this.currentSessionStart(a, attempt)) return;
+          if (run.execution !== this.profileExecution(a)) throw new Error('Coding agent settings changed; start a new review.');
+          this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, undefined, [], attempt);
+        })
+        .catch((err) => {
+          if (!this.currentSessionStart(a, attempt)) return;
+          this.profileSetupFailed(a, run, err);
+          this.emitAgent(a);
+          this.save();
+        });
+    }
     this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, undefined, undefined, attempt);
   }
 
@@ -3636,6 +3967,12 @@ export class Swarm {
         this.save();
         return;
       }
+      if (a.task === 'profile' && a.profileRun) {
+        this.profileSetupFailed(a, a.profileRun, new Error('The review worktree is missing; start a new review.'));
+        this.emitAgent(a);
+        this.save();
+        return;
+      }
       const machine = a.machine;
       // An agent who moved to their machine meanwhile can't resume a session from their old desk (machineOf).
       void this.restoreDesk(a, repo).then((dir) => {
@@ -3645,7 +3982,16 @@ export class Swarm {
     }
     const how = this.sessionRuntime(a, resumeSessionId);
     if (!mode && !this.quotaGate().allows(this.gateKey(a, this.resourceFor(a, how.cli ?? 'claude')), 'ceo', Date.now(), 0, 1)) {
-      this.quotaWaiting.set(a.id, () => this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, box, linked, attempt));
+      this.quotaWaiting.set(a.id, () => {
+        if (a.host !== 'box' && a.task === 'profile' && this.currentSessionStart(a, attempt)) {
+          a.status = 'preparing';
+          this.emitAgent(a);
+          this.save();
+          void this.startAgentSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode);
+          return;
+        }
+        this.launchSession(a, repo, cwd, prompt, systemAppend, resumeSessionId, outputSchema, mode, box, linked, attempt);
+      });
       a.status = 'stopped';
       a.lastError = 'Waiting for AI quota reset';
       this.emitAgent(a);
@@ -3750,7 +4096,7 @@ export class Swarm {
     a.turns += result.turns;
     recordCost(this.state.ops, repo.id, result.costUsd, Date.now());
     // The login its servers turned away is forgotten, so the Box reads as signed out until the manager signs it in again.
-    await this.boxMachines.signOut(this.machineOf(a), cli).catch(() => undefined);
+    await this.boxActivity(a, () => this.boxMachines.signOut(this.machineOf(a), cli)).catch(() => undefined);
     this.holdForSignIn(a, cli, again, true);
   }
 
@@ -3957,9 +4303,12 @@ export class Swarm {
 
   /** Manager's "send to QA" for any open PR (including ones opened by people); with `agentId`, that free agent tests it now. */
   async sendToQa(repoId: string, prNumber: number, agentId?: string) {
-    if (agentId && !genericWorker(this.agent(agentId))) throw new HttpError(409, 'This worker is reserved for manual profile tasks. Switch to Generic worker for PR QA.');
+    if (agentId && this.movingReviewAgents.has(agentId)) throw new HttpError(409, 'Wait for the Review host move to finish.');
+    const tester = agentId ? this.agent(agentId) : null;
+    if (tester && !genericWorker(tester)) throw new HttpError(409, 'This worker is reserved for manual profile tasks.');
+    if (tester) this.requireGenericDesk(tester);
     const repo = this.repo(repoId);
-    this.requirePlanReady(repo, agentId ? this.agent(agentId) : undefined);
+    this.requirePlanReady(repo, tester ?? undefined);
     const pr = this.repoRt.get(repo.id)?.pulls.find((p) => p.number === prNumber && p.state === 'OPEN');
     if (!pr) throw new HttpError(404, `PR #${prNumber} is not open on ${repo.fullName}`);
     const rec = this.state.qa.find((q) => q.repoId === repo.id && q.prNumber === prNumber);
@@ -3972,7 +4321,6 @@ export class Swarm {
       if (rec.preQa) Object.assign(rec, { fixReason: rec.preQa.fixReason, preQa: null }); // QA gets the test it was queued for
     }
     const dev = this.state.agents.find((a) => a.repoId === repo.id && a.role !== 'ceo' && a.task !== 'qa' && (a.prNumber === prNumber || a.branch === pr.headRefName));
-    const tester = agentId ? this.agent(agentId) : null;
     if (tester && (tester.repoId !== repo.id || tester.role === 'ceo')) throw new HttpError(400, `${tester.name} doesn't work on ${repo.fullName}`);
     if (tester && BUSY.includes(tester.status)) throw new HttpError(409, `${tester.name} is busy: ${this.agentDoing(tester)}`);
     if (tester) this.ensureUsage(tester, 'qa');
@@ -4010,7 +4358,7 @@ export class Swarm {
   }
 
   private async runQa(a: PersistedAgent, repo: PersistedRepo, rec: QaRecord) {
-    if (!genericWorker(a)) return;
+    if (!genericWorker(a) || this.preservesReviewDesk(a)) return;
     if (!compatibleHost(repo.appStarter, a.host ?? 'local')) return;
     if (this.cloudWorkPaused(a)) return;
     if (this.backend.allowWork && !this.backend.allowWork('qa', a)) return;
@@ -4258,7 +4606,7 @@ export class Swarm {
 
   /** Send a failed PR back to the agent who wrote it (or any free agent on the floor). */
   private async runFix(dev: PersistedAgent, repo: PersistedRepo, rec: QaRecord) {
-    if (!genericWorker(dev)) return;
+    if (!genericWorker(dev) || this.preservesReviewDesk(dev)) return;
     if (!compatibleHost(repo.appStarter, dev.host ?? 'local')) return;
     if (this.cloudWorkPaused(dev)) return;
     if (this.backend.allowWork && !this.backend.allowWork('fix', dev)) return;
@@ -4446,6 +4794,7 @@ export class Swarm {
     const a = this.agent(id);
     if (a.role === 'ceo') return this.messageCeo(text);
     if (a.task === 'profile' || !genericWorker(a)) throw new HttpError(409, 'Use the profile task controls. A message cannot approve or resume a deployment.');
+    if (a.task !== 'analysis') this.requireGenericDesk(a);
     const repo = this.repo(a.repoId);
     if (!text.trim()) throw new HttpError(400, 'Empty message');
     const rt = this.agentRt.get(id)!;
@@ -4547,7 +4896,8 @@ export class Swarm {
    * else instead of waiting for the manager to reset them.
    */
   private isFree(a: PersistedAgent) {
-    if (!genericWorker(a) || a.task === 'profile') return false;
+    if (!genericWorker(a) || a.task === 'profile' || this.preservesReviewDesk(a)) return false;
+    if (this.movingReviewAgents.has(a.id)) return false;
     if (this.quotaWaiting.has(a.id)) return false;
     if (a.task === 'analysis') return false; // Reserved for manual follow-ups until Clear desk or an explicit new task.
     if (a.needsSignIn) return false; // a cloud agent waiting to be signed in takes no work (docs/cloud.md)
@@ -5558,7 +5908,8 @@ export class Swarm {
         if (!repo) continue;
         const name = `${a.name}'s desk on ${repo.fullName}`;
         const trim = a.machine ? (idle: () => boolean) => this.machinesFor(a).trimDesk(a.machine!, repo.fullName, idle) : (idle: () => boolean) => this.backend.trimDesk(repo.fullName, this.agentSlug(a), idle);
-        desks.push({ key: a.id, name, endedAt: a.endedAt, busy: () => this.deskBusy(a), trim });
+        desks.push({ key: a.id, name, endedAt: a.endedAt, busy: () =>
+          this.deskBusy(a) || !!(a.host !== 'box' && a.machine && this.keepsLocalReviewDesk(a.machine)), trim });
       }
       for (const repo of this.state.repos) {
         const busy = () => !this.state.repos.includes(repo) || this.previews.active(repo);
@@ -6092,7 +6443,7 @@ export class Swarm {
     if (this.state.settings.scaling !== 'auto') return;
     for (const req of this.state.requests.filter((r) => r.status === 'pending')) {
       const a = req.agentId ? this.state.agents.find((x) => x.id === req.agentId) : undefined;
-      if (req.kind === 'let-go' && a && BUSY.includes(a.status)) continue;
+      if (req.kind === 'let-go' && a && (BUSY.includes(a.status) || this.movingReviewAgents.has(a.id))) continue;
       if (req.kind === 'let-go' && a && this.state.agents.filter((x) => x.repoId === a.repoId).length <= 1) {
         this.decide(req, { status: 'rejected', note: `${a.name} is the floor's last agent.`, decidedBy: 'auto' });
         continue;
